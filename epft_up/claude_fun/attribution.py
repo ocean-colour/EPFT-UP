@@ -1,462 +1,355 @@
-"""Spectral attribution maps (cf_design.md §8.7).
+"""Attribution methods (cf_design.md, S2.7). Owned by Stage 2; Stage 4 applies
+them to real data (S4.7).
 
-Methods
--------
-occlusion_map          band-window deletion (primary): Δμ_k, Δσ_k, ΔNLL
-integrated_gradients   per-token IG of μ_k w.r.t. r from the training-fold
-                       mean spectrum, per-nm density on a common grid
-moana_jacobian         analytic ∂ŷ_k/∂Rrs of retrained MOANA
-moana_known_answer     IG and occlusion run on MOANA as a black box
-randomization_check    maps from a model with re-initialised head weights
+1. Band-window occlusion (primary): delete every token inside a sliding window
+   (10 nm wide, 5 nm step) and record the change in the predictive mean and
+   sigma, and in the NLL where labels exist.
+2. Integrated gradients (secondary): attribution of mu_k to each token's r,
+   from the training mean spectrum on the same lambda grid, 64 steps;
+   completeness checked; divided by the local band spacing (per-nm density).
+3. Pooling attention weights: a diagnostic only, not attribution.
 
-All Claude Fun maps are averaged over T weight draws (each draw is a fixed
-function, so IG completeness holds per draw) and carry the draw spread.
-Pooling attention weights are a diagnostic only (algorithm.attention_weights).
+Weight uncertainty: every map is computed for a set of fixed posterior weight
+draws (the same draws for the intact and the perturbed spectrum, so Monte
+Carlo noise cancels in the difference) and summarised over draws.
 """
+from contextlib import contextmanager
 
-import copy
-
+import keras
 import numpy as np
 import tensorflow as tf
 import xarray as xr
+from keras import ops
 
-from epft_up.claude_fun import algorithm as alg
-from epft_up.claude_fun import pipeline as pl
-from epft_up.claude_fun import train as tr
-from epft_up.claude_fun import validation as val
-from epft_up.claude_fun.io import TAXA
+from epft_up.claude_fun.algorithm import (TAXA, _head_forward, covariance, model_inputs,
+                                          predictive_moments, prepare_inputs,
+                                          set_weight_sampling, variational_layers)
 
 DEFAULT_ATTR = {
-    'window_nm': 10.0,
-    'step_nm': 5.0,
-    'ig_steps': 64,
-    'n_draws': 200,                       # T weight samples per map
-    'density_grid_nm': (400.0, 700.0, 1.0),
-    'completeness_tol': 0.01,
-    'lat_bands': (-90.0, -30.0, -10.0, 10.0, 30.0, 90.0),
-    'min_per_band': 5,
-    'seed': 2024,
+    "window_nm": 10.0,      # S2.7 occlusion window width
+    "step_nm": 5.0,         # S2.7 occlusion window step
+    "ig_steps": 64,         # S2.7 integration steps (trapezoid, 65 points)
+    # Step-6 choices: weight draws per map, and how many test spectra get
+    # integrated gradients (it needs a backward pass per path point).
+    "n_draws": 20,
+    "ig_draws": 10,
+    "ig_samples": 100,
+    "chunk": 128,
+    # Spectra per integrated-gradient pass: each carries 65 path points, and
+    # attention memory grows as rows x T^2 (16 spectra needed > 4 GB).
+    "ig_chunk": 4,
+    "seed": 0,
 }
 
 
-def window_centres(wave_range, width=10.0, step=5.0):
-    """Centres of sliding windows spanning the model range.
-    Inputs: wave_range (lo, hi), width, step. Outputs: array."""
-    lo, hi = wave_range
-    return np.arange(lo + width / 2, hi - width / 2 + 1e-9, step)
+# --- Fixed posterior weight draws ----------------------------------------------
+
+def _mean_and_rho(layer):
+    """Inputs: a variational layer. Outputs: list of (mean var, rho var) pairs."""
+    if hasattr(layer, "kernel_mu"):
+        return [(layer.kernel_mu, layer.kernel_rho), (layer.bias_mu, layer.bias_rho)]
+    return [(layer.mu, layer.rho)]
 
 
-def _drop_window(spec, lo, hi):
-    out = {'wave': [], 'rrs': [], 'sigma': [], 'sst': spec['sst']}
-    for w, r, s in zip(spec['wave'], spec['rrs'], spec['sigma']):
-        keep = ~((w >= lo) & (w < hi))
-        out['wave'].append(w[keep])
-        out['rrs'].append(r[keep])
-        out['sigma'].append(s[keep])
-    return out
+def sample_weight_draws(model, n, seed=0):
+    """n posterior draws of every variational weight, w = mu + softplus(rho) eps.
+    Inputs: model; n; seed. Outputs: list of n lists of numpy arrays, in the
+    order of _mean_and_rho over variational_layers(model)."""
+    rng = np.random.default_rng(seed)
+    pairs = [p for layer in variational_layers(model) for p in _mean_and_rho(layer)]
+    draws = []
+    for _ in range(n):
+        draws.append([np.asarray(m) + np.log1p(np.exp(np.asarray(r)))
+                      * rng.standard_normal(m.shape).astype(np.float32) for m, r in pairs])
+    return draws
 
 
-def _marginal_draws(model, spec, T, seed):
-    """(mu (T,n,3), sd (T,n,3)) in log10 for each weight draw (sd = √Σ_kk)."""
-    mu_t, cov_t = alg._draws(model, spec, T, seed)
-    return mu_t, np.sqrt(np.einsum('tnii->tni', cov_t))
-
-
-def _n_in_range(spec, cfg):
-    lo, hi = cfg['wave_range_nm']
-    return np.array([np.sum((w >= lo) & (w <= hi)) for w in spec['wave']])
-
-
-def occlusion_map(models, spec, labels=None, cfg=None):
-    """Band-window occlusion: delete all tokens in each window and record the
-    change of the per-draw μ_k and σ_k, and of the predictive NLL where labels
-    exist. Deletion is in-distribution for a set encoder trained with band
-    dropout, so no fill value is needed.
-
-    Inputs: models (model or list), spec, labels (optional), cfg (DEFAULT_ATTR).
-    Outputs: xarray.Dataset dims (window, sample, taxon): ``d_mu``,
-    ``d_mu_sd`` (spread over draws), ``d_sigma``, ``d_sigma_sd``, ``d_nll``
-    (NaN without labels or for empty windows).
-    """
-    cfg = {**DEFAULT_ATTR, **(cfg or {})}
-    models = models if isinstance(models, (list, tuple)) else [models]
-    mcfg = models[0]['cfg']
-    C = window_centres(mcfg['wave_range_nm'], cfg['window_nm'], cfg['step_nm'])
-    n = len(spec['rrs'])
-    T = cfg['n_draws']
-    base = [_marginal_draws(m, spec, T, cfg['seed'] + 17 * k) for k, m in enumerate(models)]
-    mu0 = np.concatenate([b[0] for b in base])
-    sd0 = np.concatenate([b[1] for b in base])
-    dmu = np.full((C.size, n, 3), np.nan)
-    dmu_sd, dsg, dsg_sd, dnll = (np.full_like(dmu, np.nan) for _ in range(4))
-    nll0 = _pred_nll(mu0, sd0, labels) if labels is not None else None
-    for j, c in enumerate(C):
-        so = _drop_window(spec, c - cfg['window_nm'] / 2, c + cfg['window_nm'] / 2)
-        rows = np.flatnonzero(_n_in_range(so, mcfg) > 0)
-        if rows.size == 0:
-            continue
-        sub = alg.subset(so, rows)
-        dr = [_marginal_draws(m, sub, T, cfg['seed'] + 17 * k) for k, m in enumerate(models)]
-        mu1 = np.concatenate([d[0] for d in dr])
-        sd1 = np.concatenate([d[1] for d in dr])
-        d1, d2 = mu1 - mu0[:, rows], sd1 - sd0[:, rows]
-        dmu[j, rows], dmu_sd[j, rows] = d1.mean(0), d1.std(0)
-        dsg[j, rows], dsg_sd[j, rows] = d2.mean(0), d2.std(0)
-        if labels is not None:
-            dnll[j, rows] = _pred_nll(mu1, sd1, tr.sub_labels(labels, rows)) - nll0[rows]
-    return xr.Dataset({'d_mu': (('window', 'sample', 'taxon'), dmu),
-                       'd_mu_sd': (('window', 'sample', 'taxon'), dmu_sd),
-                       'd_sigma': (('window', 'sample', 'taxon'), dsg),
-                       'd_sigma_sd': (('window', 'sample', 'taxon'), dsg_sd),
-                       'd_nll': (('window', 'sample', 'taxon'), dnll)},
-                      coords={'window': C, 'taxon': list(TAXA)})
-
-
-def _pred_nll(mu_t, sd_t, labels):
-    """Per-taxon marginal NLL of the moment-matched predictive (observed:
-    Gaussian; censored: −log Φ). Outputs: (n,3)."""
-    from scipy.special import log_ndtr
-    m = mu_t.mean(0)
-    s = np.sqrt((sd_t ** 2).mean(0) + mu_t.var(0))
-    y, o, c = labels['y'], labels['observed'], labels['censored']
-    z = (y - m) / s
-    return np.where(o, 0.5 * np.log(2 * np.pi) + np.log(s) + 0.5 * z ** 2,
-                    np.where(c, -log_ndtr(z), np.nan))
-
-
-def integrated_gradients(models, spec, baseline, cfg=None):
-    """Integrated gradients of μ_k (log10) w.r.t. the token feature r = Rrs/s_R.
-
-    Path: r(α) = r0 + α(r − r0), r0 the baseline spectrum (training-fold mean)
-    interpolated to the sample's own λ; σ and λ features fixed at the input's.
-    Midpoint rule with ``ig_steps`` points; one fixed weight draw per pass, so
-    completeness Σ attr = μ(x) − μ(baseline) holds per draw (checked).
-    The encoder Jacobian along the path is computed once per sample and
-    chained with each draw's head Jacobian.
-
-    Inputs: models, spec, baseline (dict ``wave``, ``rrs``), cfg.
-    Outputs: xarray.Dataset — ``density`` / ``density_sd`` (sample, grid,
-    taxon) per-nm attribution on the common grid (mean / spread over draws),
-    ``completeness_err`` (sample, taxon; worst relative error over draws),
-    ``delta`` (sample, taxon; mean μ(x) − μ(x0)); attrs ``tokens`` is not
-    stored (use :func:`ig_tokens` for raw per-token values).
-    """
-    cfg = {**DEFAULT_ATTR, **(cfg or {})}
-    models = models if isinstance(models, (list, tuple)) else [models]
-    g = np.arange(cfg['density_grid_nm'][0], cfg['density_grid_nm'][1] + 1e-9, cfg['density_grid_nm'][2])
-    n = len(spec['rrs'])
-    dens = np.full((n, g.size, 3), np.nan)
-    dens_sd = np.full_like(dens, np.nan)
-    comp = np.full((n, 3), np.nan)
-    delta = np.full((n, 3), np.nan)
-    for i in range(n):
-        per_draw, errs, dl = [], [], []
-        for k, m in enumerate(models):
-            w, A, err, d = ig_tokens(m, spec, i, baseline, cfg, seed=cfg['seed'] + 17 * k)
-            spacing = np.gradient(w) if w.size > 1 else np.ones(1)
-            for a in A:                       # a: (3, n_tok) per draw
-                per_draw.append(np.stack([np.interp(g, w, a[q] / spacing, left=np.nan, right=np.nan)
-                                          for q in range(3)], axis=1))
-            errs.append(err)
-            dl.append(d)
-        P = np.stack(per_draw)
-        dens[i], dens_sd[i] = P.mean(0), P.std(0)
-        comp[i] = np.max(np.concatenate(errs), axis=0)
-        delta[i] = np.concatenate(dl).mean(0)
-    return xr.Dataset({'density': (('sample', 'grid', 'taxon'), dens),
-                       'density_sd': (('sample', 'grid', 'taxon'), dens_sd),
-                       'completeness_err': (('sample', 'taxon'), comp),
-                       'delta': (('sample', 'taxon'), delta)},
-                      coords={'grid': g, 'taxon': list(TAXA)})
-
-
-def ig_tokens(model, spec, i, baseline, cfg=None, seed=0):
-    """Per-token IG for one sample and one model.
-
-    Inputs: model, spec, i (sample index), baseline, cfg, seed.
-    Outputs: (wave (m,), attr (T, 3, m) log10 per token, completeness
-    relative error (T, 3), delta μ(x) − μ(x0) (T, 3)).
-    """
-    cfg = {**DEFAULT_ATTR, **(cfg or {})}
-    mc, st = model['cfg'], model['stats']
-    if mc['encoder'] != 'set':
-        raise ValueError("IG is implemented for the set encoder")
-    b = alg.make_batch(alg.subset(spec, [i]), st, mc)
-    m = int(b['mask'][0].sum())
-    w = b['wave'][0]
-    x = b['x'][:, :m]
-    r = x[0, :, 0].astype(np.float64)
-    r0 = np.interp(w, baseline['wave'], baseline['rrs']) / st['s_R']
-    S = cfg['ig_steps']
-    a = (np.arange(S) + 0.5) / S
-    rest = tf.constant(np.repeat(x[:, :, 1:], S, axis=0))
-    Rp = tf.constant((r0[None, :] + a[:, None] * (r - r0)[None, :]).astype(np.float32))
-    ones = tf.ones((S, m), tf.bool)
-    with tf.GradientTape() as tape:
-        tape.watch(Rp)
-        hp, _ = model['encoder'](tf.concat([Rp[:, :, None], rest], -1), ones, training=False)
+@contextmanager
+def fixed_weights(model, draw):
+    """Within the block the model is deterministic with the given weight draw
+    (draw = None: posterior means). Restores the means and turns sampling back
+    on afterwards. Inputs: model; draw (from sample_weight_draws) or None."""
+    pairs = [p for layer in variational_layers(model) for p in _mean_and_rho(layer)]
+    saved = [np.asarray(m) for m, _ in pairs]
     try:
-        Jh = tape.batch_jacobian(hp, Rp)
-    except Exception:
-        with tf.GradientTape() as tape:
-            tape.watch(Rp)
-            hp, _ = model['encoder'](tf.concat([Rp[:, :, None], rest], -1), ones, training=False)
-        Jh = tape.batch_jacobian(hp, Rp, experimental_use_pfor=False)
-    xe = np.concatenate([x, x], 0)
-    xe[1, :, 0] = r0
-    he, _ = model['encoder'](tf.constant(xe), tf.ones((2, m), tf.bool), training=False)
-    sst_p = tf.constant(np.repeat(b['sst'], S, 0))
-    sst_e = tf.constant(np.repeat(b['sst'], 2, 0))
-    ys = tf.constant(np.asarray(st['y_sd'], np.float32))
-    mode = 'sample' if mc['bayesian_head'] else 'mean'
-    T = cfg['n_draws'] if mode == 'sample' else 1
-    attrs, errs, deltas = [], [], []
-    for t in range(T):
-        with tf.GradientTape() as t2:
-            t2.watch(hp)
-            mu, _, _ = alg.head_forward(model, hp, sst_p, mode=mode, seed=[seed, t])
-            mu = mu * ys
-        G = t2.batch_jacobian(mu, hp)                                    # (S,3,d)
-        grad = tf.einsum('skd,sdt->kt', G, Jh).numpy() / S             # path mean
-        att = grad * (r - r0)[None, :]
-        me, _, _ = alg.head_forward(model, he, sst_e, mode=mode, seed=[seed, t])
-        me = (me * ys).numpy()
-        d = me[0] - me[1]
-        attrs.append(att)
-        deltas.append(d)
-        errs.append(np.abs(att.sum(1) - d) / np.maximum(np.abs(d), 1e-6))
-    return w, np.stack(attrs), np.stack(errs), np.stack(deltas)
+        set_weight_sampling(model, False)
+        if draw is not None:
+            for (m, _), w in zip(pairs, draw):
+                m.assign(w)
+        yield model
+    finally:
+        for (m, _), w in zip(pairs, saved):
+            m.assign(w)
+        set_weight_sampling(model, True)
 
 
-# ==========================================================================
-# MOANA references
-# ==========================================================================
+def _encoder(model):
+    """Cached sub-model: inputs -> pooled h (deterministic, dropout off)."""
+    if getattr(model, "_cf_encoder", None) is None:
+        model._cf_encoder = keras.Model(model.input, model.get_layer("pool").output)
+    return model._cf_encoder
 
-def moana_jacobian(mm, R124, sst):
-    """Analytic ∂log10ŷ_k/∂Rrs(λ) of a retrained MOANA (standardise → project
-    → evaluate). With z = (R − R̄)/sd and w = Σ_j c_j V_j,
-    ``J = [w − mean(w) − z (w·z)/(N−1)] / sd``; linear-space Pro adds the
-    factor 1/(ŷ ln 10) (0 where ŷ is floored). Satisfies Σ_λ J·Rrs = 0 and
-    Σ_λ J = 0.
 
-    Inputs: mm (validation.moana_fit), R124 (n,124), sst (n,).
-    Outputs: (n, 3, 124).
-    """
-    R = np.atleast_2d(np.asarray(R124, float))
-    N = R.shape[1]
-    Z = val.moana_standardize(R)
-    sd = R.std(1, ddof=1, keepdims=True)
-    out = np.zeros((R.shape[0], 3, N))
-    for k, t in enumerate(TAXA):
-        npc = mm['n_pc'][t]
-        w = mm['coef'][t][1:1 + npc] @ mm['V'][:npc]
-        J = (w[None, :] - w.mean() - Z * (Z @ w)[:, None] / (N - 1)) / sd
-        if mm['space'][t] == 'linear':
-            y = val.moana_raw(mm, R, sst, t)
-            J = np.where((y > mm['log_clip'])[:, None], J / (np.maximum(y, 1e-30)[:, None] * np.log(10)), 0.0)
-        out[:, k] = J
+def draw_outputs(model, x, draws, chunk=128):
+    """mu and Sigma for each fixed weight draw; the encoder runs once.
+    Inputs: model; x (prepare_inputs dict); draws (list, or [None] for the
+    posterior mean); chunk. Outputs: mu (D, B, 3), cov (D, B, 3, 3),
+    standardised units, numpy float64."""
+    if model.cf_config["mc_dropout"]:
+        raise ValueError("attribution assumes mc_dropout off (deterministic encoder)")
+    xm = model_inputs(x)
+    h = np.concatenate([np.asarray(_encoder(model)({k: v[a:a + chunk] for k, v in xm.items()},
+                                                   training=False))
+                        for a in range(0, len(xm["sst"]), chunk)])
+    mus, covs = [], []
+    for draw in draws:
+        with fixed_weights(model, draw):
+            o = _head_forward(model, ops.convert_to_tensor(h), ops.convert_to_tensor(xm["sst"]))
+        mus.append(np.asarray(o["mu"], float))
+        covs.append(np.asarray(covariance(o["sigma"], o["corr_chol"]), float))
+    return np.stack(mus), np.stack(covs)
+
+
+def predictive_log10(model, x, draws, standardisation, chunk=128):
+    """Predictive mean and sigma_total in log10 units over the fixed draws.
+    Inputs: model; x; draws; standardisation; chunk. Outputs: mean (B, 3),
+    sigma (B, 3)."""
+    s, m = np.asarray(standardisation["y_std"]), np.asarray(standardisation["y_mean"])
+    mu, cov = draw_outputs(model, x, draws, chunk)
+    mean, _, _, tot = predictive_moments(m + s * mu, cov * np.outer(s, s))
+    return mean, np.sqrt(np.diagonal(tot, axis1=1, axis2=2))
+
+
+# --- Occlusion -------------------------------------------------------------------
+
+def window_starts(model_cfg, attr=DEFAULT_ATTR):
+    """Inputs: model config (wl_range_nm); attr. Outputs: (W,) window starts,
+    nm; windows [start, start + width) cover the model range."""
+    lo, hi = model_cfg["wl_range_nm"]
+    return np.arange(lo, hi - attr["window_nm"] + attr["step_nm"] / 2, attr["step_nm"])
+
+
+def occlude(x, start, width, hi=None):
+    """Inputs: x (prepare_inputs dict); window [start, start + width) nm,
+    closed at the top when it ends at the model range's upper limit hi (so a
+    700 nm band is occludable). Outputs: copy of x with tokens in the window
+    masked out (deleted), and (B,) number of tokens deleted per sample."""
+    wl = x["wavelength"]
+    end = start + width
+    top = (wl <= end) if (hi is not None and end >= hi) else (wl < end)
+    hit = x["mask"] & (wl >= start) & top
+    return dict(x, mask=x["mask"] & ~hit), hit.sum(axis=1)
+
+
+def observed_labels_log10(ds):
+    """Inputs: A4.1 Dataset. Outputs: (n, 3) log10 labels, NaN where censored
+    or missing."""
+    ab, cen = ds["abundance"].values, ds["censored"].values
+    ok = np.isfinite(ab) & ~cen
+    return np.where(ok, np.log10(np.where(ok, ab, 1.0)), np.nan)
+
+
+def _nll(y, mean, sigma):
+    """Per-taxon Gaussian NLL of observed labels (NaN where unobserved)."""
+    return 0.5 * np.log(2 * np.pi) + np.log(sigma) + 0.5 * ((y - mean) / sigma) ** 2
+
+
+def occlusion_maps(moments_fn, x, starts, width, y=None, hi=None):
+    """Band-window occlusion (S2.7) with any predictive function.
+    Inputs: moments_fn(x) -> (mean (B, 3), sigma (B, 3)) in log10 units;
+    x (prepare_inputs dict); starts (W,) nm; width nm; y ((B, 3) log10
+    labels with NaN, or None); hi (model range top, nm). Outputs: xarray.Dataset with dmu, dsigma, dnll
+    (window, sample, taxon) = occluded minus intact, and n_deleted
+    (window, sample)."""
+    mean0, sig0 = moments_fn(x)
+    dmu, dsig, dnll, ndel = [], [], [], []
+    for a in starts:
+        xo, n = occlude(x, a, width, hi)
+        mean, sig = (mean0, sig0) if not n.any() else moments_fn(xo)
+        dmu.append(mean - mean0)
+        dsig.append(sig - sig0)
+        ndel.append(n)
+        if y is not None:
+            dnll.append(_nll(y, mean, sig) - _nll(y, mean0, sig0))
+    w, s, t = ("window", "sample", "taxon")
+    out = xr.Dataset({"dmu": ((w, s, t), np.stack(dmu)), "dsigma": ((w, s, t), np.stack(dsig)),
+                      "n_deleted": ((w, s), np.stack(ndel))},
+                     coords={"window": starts + width / 2, "taxon": list(TAXA)})
+    if y is not None:
+        out["dnll"] = ((w, s, t), np.stack(dnll))
+    out["window"].attrs.update(units="nm", long_name="window centre", width_nm=width)
     return out
 
 
-def ig_blackbox(f, x, x0, steps=64, grad=None, h_rel=1e-5):
-    """Integrated gradients of a scalar black-box f (midpoint rule); gradients
-    by central differences unless ``grad`` is given.
-    Inputs: f (callable (b,m)→(b,)), x, x0 (m,), steps, grad, h_rel.
-    Outputs: attributions (m,)."""
-    x, x0 = np.asarray(x, float), np.asarray(x0, float)
-    a = (np.arange(steps) + 0.5) / steps
-    P = x0[None] + a[:, None] * (x - x0)[None]
-    if grad is None:
-        h = h_rel * max(np.max(np.abs(x)), 1e-12)
-        m = x.size
-        E = np.eye(m) * h
-        G = np.zeros_like(P)
-        for s, p in enumerate(P):
-            G[s] = (f(p[None] + E) - f(p[None] - E)) / (2 * h)
-    else:
-        G = np.stack([grad(p) for p in P])
-    return G.mean(0) * (x - x0)
+def model_occlusion(model, ds, standardisation, attr=DEFAULT_ATTR, draws=None):
+    """Occlusion maps of a Claude Fun model, summarised over fixed weight draws
+    (S2.7). Inputs: model; ds (A4.1); standardisation; attr; draws (default:
+    attr['n_draws'] new draws). Outputs: occlusion_maps Dataset (log10 units;
+    dsigma of the total predictive sigma)."""
+    draws = sample_weight_draws(model, attr["n_draws"], attr["seed"]) if draws is None else draws
+    x = prepare_inputs(ds, standardisation, model.cf_config)
+    fn = lambda xx: predictive_log10(model, xx, draws, standardisation, attr["chunk"])  # noqa: E731
+    starts = window_starts(model.cf_config, attr)
+    return occlusion_maps(fn, x, starts, attr["window_nm"], observed_labels_log10(ds),
+                          hi=model.cf_config["wl_range_nm"][1])
 
 
-def occlusion_blackbox(f, wave, x, centres, width, grid):
-    """Occlusion for a fixed-grid black box: delete bands of ``wave`` in each
-    window, re-interpolate to ``grid`` (the model interpolates across the gap;
-    edges are held constant) and record f(occluded) − f(full).
-    Inputs: f ((b,m)→(b,)), wave, x (native), centres, width, grid.
-    Outputs: (n_windows,) deltas."""
-    full = np.interp(grid, wave, x)
-    base = f(full[None])[0]
-    out = np.zeros(len(centres))
-    for j, c in enumerate(centres):
-        keep = ~((wave >= c - width / 2) & (wave < c + width / 2))
-        out[j] = f(np.interp(grid, wave[keep], x[keep])[None])[0] - base
+
+# --- Integrated gradients ---------------------------------------------------------
+
+def mean_spectrum(ds):
+    """Training-fold mean Rrs per wavelength (the S2.7 baseline).
+    Inputs: A4.1 Dataset (the training fold). Outputs: (wl, mean Rrs) over
+    wavelengths with at least one finite value."""
+    import warnings
+    with warnings.catch_warnings():                       # all-NaN columns are expected
+        warnings.simplefilter("ignore", RuntimeWarning)
+        m = np.nanmean(ds["rrs"].values, axis=0)
+    ok = np.isfinite(m)
+    return ds["wavelength"].values[ok], m[ok]
+
+
+def baseline_tokens(x, baseline, s_R):
+    """Tokens with r replaced by the baseline spectrum interpolated at each
+    token's lambda (same grid as the sample; u and lambda features unchanged).
+    Inputs: x; baseline (wl, rrs); s_R. Outputs: (B, T, F) float32."""
+    tok = x["tokens"].copy()
+    r0 = np.interp(np.nan_to_num(x["wavelength"]), baseline[0], baseline[1]) / s_R
+    tok[..., 0] = np.where(x["mask"], r0, 0.0)
+    return tok
+
+
+def integrated_gradients(forward, x, base_tokens, steps=64, chunk=4):
+    """Integrated gradients of mu_k with respect to each token's r (S2.7),
+    trapezoid rule over steps intervals on the straight path from the
+    baseline. Inputs: forward(dict) -> mu tensor (B, 3), the dict holding
+    tokens, mask, sst, wavelength; x (prepare_inputs dict); base_tokens
+    (B, T, F); steps; chunk (samples per pass). Outputs: attr (B, T, 3),
+    zero at padding; delta (B, 3) = mu(x) - mu(baseline)."""
+    alpha = np.linspace(0.0, 1.0, steps + 1).astype(np.float32)
+    wts = np.full(steps + 1, 1.0 / steps, np.float32)
+    wts[[0, -1]] *= 0.5
+    attr, delta = [], []
+    for a in range(0, len(x["sst"]), chunk):
+        sl = slice(a, a + chunk)
+        tok, b = x["tokens"][sl], base_tokens[sl]
+        c = len(tok)
+        path = b[None] + alpha[:, None, None, None] * (tok - b)[None]       # (S+1, c, T, F)
+        rep = lambda v: np.broadcast_to(v[None], (steps + 1,) + v.shape).reshape(  # noqa: E731
+            ((steps + 1) * c,) + v.shape[1:])
+        xp = {"tokens": tf.constant(path.reshape((-1,) + tok.shape[1:])),
+              "mask": tf.constant(rep(x["mask"][sl])), "sst": tf.constant(rep(x["sst"][sl])),
+              "wavelength": tf.constant(rep(x["wavelength"][sl]).astype(np.float32))}
+        with tf.GradientTape(persistent=True) as tape:
+            tape.watch(xp["tokens"])
+            mu = tf.reshape(forward(xp), (steps + 1, c, 3))
+            # Rows are independent spectra, so the gradient of the sum over
+            # rows gives each row's own gradient. Slicing must happen inside
+            # the tape to be recorded.
+            targets = [tf.reduce_sum(mu[..., k]) for k in range(3)]
+        g = np.stack([tape.gradient(targets[k], xp["tokens"]).numpy()[..., 0]
+                      for k in range(3)], axis=-1).reshape(steps + 1, c, -1, 3)
+        del tape
+        avg = np.tensordot(wts, g, axes=(0, 0))                             # (c, T, 3)
+        diff = (tok[..., 0] - b[..., 0])[..., None]
+        attr.append(np.where(x["mask"][sl][..., None], avg * diff, 0.0))
+        delta.append(mu[-1].numpy() - mu[0].numpy())
+    return np.concatenate(attr), np.concatenate(delta)
+
+
+def local_spacing(wavelength, mask):
+    """Width each token stands for: half the distance between its neighbours
+    (one-sided at the ends), so dropped bands widen their neighbours.
+    Inputs: wavelength (B, T) nm, ascending within the mask; mask (B, T).
+    Outputs: (B, T) nm, NaN at padding."""
+    out = np.full(wavelength.shape, np.nan)
+    for i in range(len(mask)):
+        w = wavelength[i, mask[i]]
+        if w.size == 1:
+            out[i, mask[i]] = 1.0
+            continue
+        e = np.concatenate([[w[0] - (w[1] - w[0]) / 2], (w[1:] + w[:-1]) / 2,
+                            [w[-1] + (w[-1] - w[-2]) / 2]])
+        out[i, mask[i]] = np.diff(e)
     return out
 
 
-def moana_known_answer(mm, wave, R_native, sst, baseline124, cfg=None, pipeline_cfg=None):
-    """Known-answer check (§8.7): run IG and occlusion on retrained MOANA as a
-    black box. IG must recover the analytic Jacobian (correlation of IG with
-    J(x)⊙(x − x0) > 0.9 over 414–660 nm); occlusion must put its largest
-    effects in the same windows as the linearised Jacobian prediction J·ΔR.
-
-    Inputs: mm (moana_fit), wave (native), R_native (n, m), sst (n,),
-    baseline124 (124,), cfg, pipeline_cfg.
-    Outputs: dict of (n,3) arrays ``ig_corr``, ``ig_completeness``,
-    ``occ_corr`` (Δ vs J·ΔR over windows), ``occ_top3_overlap`` (0–3), plus
-    ``pass_ig`` (bool, median ig_corr > 0.9 for every taxon) and the sum-rule
-    residuals ``sum_JR`` and ``sum_J`` (max |·| relative).
-    """
-    cfg = {**DEFAULT_ATTR, **(cfg or {})}
-    g = pl.moana_grid(pipeline_cfg)
-    C = window_centres((g[0], g[-1]), cfg['window_nm'], cfg['step_nm'])
-    n = len(R_native)
-    out = {k: np.full((n, 3), np.nan) for k in ('ig_corr', 'ig_completeness', 'occ_corr', 'occ_top3_overlap')}
-    R124 = np.vstack([np.interp(g, wave, r) for r in R_native])
-    J = moana_jacobian(mm, R124, sst)
-    scale = np.abs(J).max(axis=2) * np.abs(R124).sum(axis=1)[:, None]
-    nz = scale > 0                      # floored linear Pro has J = 0
-    out['sum_JR'] = float(np.max(np.abs(np.einsum('nkm,nm->nk', J, R124))[nz] / scale[nz])) if nz.any() else 0.0
-    out['sum_J'] = float(np.max(np.abs(J.sum(2))[nz] / np.abs(J).sum(2)[nz])) if nz.any() else 0.0
-    for i in range(n):
-        for k, t in enumerate(TAXA):
-            f = lambda X: val.moana_log10(mm, X, np.full(len(X), sst[i]), t)
-            ig = ig_blackbox(f, R124[i], baseline124, cfg['ig_steps'])
-            target = J[i, k] * (R124[i] - baseline124)
-            if np.std(ig) == 0 or np.std(target) == 0:
-                continue                # e.g. linear Pro floored at log_clip: no sensitivity
-            out['ig_corr'][i, k] = np.corrcoef(ig, target)[0, 1]
-            d = f(R124[i][None])[0] - f(baseline124[None])[0]
-            out['ig_completeness'][i, k] = abs(ig.sum() - d) / max(abs(d), 1e-9)
-            occ = occlusion_blackbox(f, wave, R_native[i], C, cfg['window_nm'], g)
-            lin = np.array([J[i, k] @ (np.interp(g, wave[~((wave >= c - cfg['window_nm'] / 2) & (wave < c + cfg['window_nm'] / 2))],
-                                                 R_native[i][~((wave >= c - cfg['window_nm'] / 2) & (wave < c + cfg['window_nm'] / 2))])
-                                       - R124[i]) for c in C])
-            out['occ_corr'][i, k] = np.corrcoef(occ, lin)[0, 1] if np.std(occ) > 0 else np.nan
-            out['occ_top3_overlap'][i, k] = len(set(np.argsort(-np.abs(occ))[:3]) & set(np.argsort(-np.abs(lin))[:3]))
-    out['pass_ig'] = bool(np.all(np.nanmedian(out['ig_corr'], axis=0) > 0.9))
-    out['windows'] = C
-    return out
+def model_integrated_gradients(model, ds, standardisation, baseline, attr=DEFAULT_ATTR,
+                               draws=None):
+    """Integrated-gradient maps of a Claude Fun model over fixed weight draws.
+    Inputs: model; ds (A4.1; the first attr['ig_samples'] samples are used);
+    standardisation; baseline (mean_spectrum of the training fold); attr;
+    draws (default attr['ig_draws'] new draws). Outputs: xarray.Dataset with
+    attr and density (draw, sample, token, taxon), log10 units and log10 per
+    nm; delta and sum_attr (draw, sample, taxon); wavelength (sample, token)."""
+    draws = sample_weight_draws(model, attr["ig_draws"], attr["seed"]) if draws is None else draws
+    ds = ds.isel(sample=slice(0, attr["ig_samples"]))
+    x = prepare_inputs(ds, standardisation, model.cf_config)
+    base = baseline_tokens(x, baseline, standardisation["s_R"])
+    s = np.asarray(standardisation["y_std"])
+    forward = lambda xx: model(model_inputs(xx), training=False)["mu"]  # noqa: E731
+    A, D = [], []
+    for draw in draws:
+        with fixed_weights(model, draw):
+            a, d = integrated_gradients(forward, x, base, attr["ig_steps"], attr["ig_chunk"])
+        A.append(a * s), D.append(d * s)
+    A, D = np.stack(A), np.stack(D)
+    width = local_spacing(x["wavelength"], x["mask"])
+    dims = ("draw", "sample", "token", "taxon")
+    return xr.Dataset(
+        {"attr": (dims, A, {"units": "log10(cells mL-1)"}),
+         "density": (dims, A / np.where(np.isfinite(width), width, np.inf)[None, ..., None],
+                     {"units": "log10(cells mL-1) nm-1"}),
+         "delta": (("draw", "sample", "taxon"), D), "sum_attr": (("draw", "sample", "taxon"),
+                                                                 A.sum(axis=2)),
+         "wavelength": (("sample", "token"), x["wavelength"]),
+         "spacing": (("sample", "token"), width)},
+        coords={"taxon": list(TAXA)})
 
 
-# ==========================================================================
-# Sanity checks and orchestration
-# ==========================================================================
-
-def randomized_head(model):
-    """Copy of a model with the trained encoder and a freshly initialised head
-    (model-randomisation check). Inputs: model. Outputs: model dict."""
-    new = alg.build_model(model['cfg'], model['stats'])
-    for a, b in zip(model['encoder'].weights, new['encoder'].weights):
-        b.assign(a)
-    new['meta'] = {'randomized_head': True}
-    return new
+def completeness_error(ig, floor=0.01):
+    """Relative completeness error |sum attr - delta| / |delta| (S2.7), only
+    where |delta| >= floor (log10 units) so near-zero differences do not
+    divide by ~0. Inputs: model_integrated_gradients Dataset; floor.
+    Outputs: 1-D array of relative errors."""
+    d, s = ig["delta"].values, ig["sum_attr"].values
+    ok = np.abs(d) >= floor
+    return np.abs(s[ok] - d[ok]) / np.abs(d[ok])
 
 
-def randomization_check(models, spec, cfg=None):
-    """Correlation (over windows) between sample-mean occlusion Δμ maps of the
-    trained and head-randomised models; structure should not survive.
-    Inputs: models, spec, cfg. Outputs: dict taxon → correlation."""
-    cfg = {**DEFAULT_ATTR, **(cfg or {})}
-    models = models if isinstance(models, (list, tuple)) else [models]
-    a = occlusion_map(models, spec, None, cfg)['d_mu'].mean('sample')
-    b = occlusion_map([randomized_head(m) for m in models], spec, None, cfg)['d_mu'].mean('sample')
-    out = {}
-    for t in TAXA:
-        x, y = a.sel(taxon=t).values, b.sel(taxon=t).values
-        ok = np.isfinite(x) & np.isfinite(y)
-        out[t] = float(np.corrcoef(x[ok], y[ok])[0, 1]) if ok.sum() > 2 and np.std(y[ok]) > 0 else np.nan
-    return out
+def binned_density(ig, edges):
+    """Mean IG density per lambda bin over draws, samples and tokens.
+    Inputs: model_integrated_gradients Dataset; edges (nm). Outputs: dict of
+    (n_bins, 3) arrays 'mean_abs', 'mean', and 'draw_sd' (sd over draws of
+    the per-draw mean_abs)."""
+    wl, den = ig["wavelength"].values, ig["density"].values          # (S,T), (D,S,T,3)
+    idx = np.digitize(wl, edges) - 1
+    nb = len(edges) - 1
+    per_draw = np.full((den.shape[0], nb, 3), np.nan)
+    signed = np.full((nb, 3), np.nan)
+    for j in range(nb):
+        sel = (idx == j) & np.isfinite(wl)
+        if sel.any():
+            v = den[:, sel, :]                                          # (D, n, 3)
+            per_draw[:, j] = np.abs(v).mean(axis=1)
+            signed[j] = v.mean(axis=(0, 1))
+    return {"mean_abs": per_draw.mean(axis=0), "mean": signed, "draw_sd": per_draw.std(axis=0)}
 
 
-def maps_for(models, spec, labels, baseline, mm=None, R124=None, sst=None, lat=None, cfg=None,
-             randomize=False):
-    """All maps for one set of held-out samples.
+# --- Attention diagnostic ---------------------------------------------------------
 
-    Inputs: models; spec, labels (held-out); baseline (training mean spectrum
-    dict); mm (retrained MOANA, optional) with R124, sst for its Jacobian;
-    lat (for stratification); cfg; randomize (also run the randomisation
-    check).
-    Outputs: dict ``occlusion``, ``ig`` (Datasets), ``moana_jacobian``
-    (n,3,124) or None, ``attention`` (list), ``lat``, ``randomization``.
-    """
-    cfg = {**DEFAULT_ATTR, **(cfg or {})}
-    out = {'occlusion': occlusion_map(models, spec, labels, cfg),
-           'ig': integrated_gradients(models, spec, baseline, cfg),
-           'moana_jacobian': moana_jacobian(mm, R124, sst) if mm is not None else None,
-           'lat': np.asarray(lat) if lat is not None else None,
-           'randomization': randomization_check(models, spec, cfg) if randomize else None}
-    m0 = models[0] if isinstance(models, (list, tuple)) else models
-    out['attention'] = alg.attention_weights(m0, spec) if m0['cfg']['encoder'] == 'set' else None
-    return out
-
-
-def fold_maps(models, data, trn, tst, cfg=None, train_cfg=None, pipeline_cfg=None, randomize=False):
-    """``run_cv`` callback: maps for one CV fold (baseline and MOANA from the
-    training rows). Inputs: models, data, trn, tst, cfgs. Outputs: maps_for
-    dict plus ``test_rows``."""
-    tc = train_cfg or tr.DEFAULT_TRAIN
-    spec = alg.subset(data['spec'], tst)
-    labels = tr.sub_labels(data['labels'], tst)
-    baseline = {'wave': data['wave'], 'rrs': np.nanmean(data['rrs'][trn], axis=0)}
-    R124 = val.to_moana_grid(data, cfg=pipeline_cfg)
-    sst = np.asarray(data['spec']['sst'])
-    mm = val.moana_fit(R124[trn], tr.sub_labels(data['labels'], trn), data['ds']['abundance'].values[trn],
-                       sst[trn], tc['moana'])
-    out = maps_for(models, spec, labels, baseline, mm, R124[tst], sst[tst], data['lat'][tst], cfg, randomize)
-    out['test_rows'] = np.asarray(tst)
-    return out
-
-
-def combine_maps(maps, sample_index=None):
-    """Stack per-fold (or per-set) map dicts into one Dataset over samples,
-    with fold means and spreads.
-
-    Inputs: maps (list of maps_for/fold_maps dicts).
-    Outputs: xarray.Dataset — per-sample ``occ_d_mu``, ``occ_d_sigma``,
-    ``occ_d_nll`` (sample, window, taxon), ``ig_density`` (sample, grid,
-    taxon), ``ig_completeness_err``, ``moana_jacobian`` (sample, taxon,
-    moana_wave), ``lat``, ``fold``; fold summaries ``occ_d_mu_fold``
-    (fold, window, taxon) and ``ig_density_fold`` (fold, grid, taxon).
-    """
-    occ = xr.concat([m['occlusion'] for m in maps], dim='sample')
-    ig = xr.concat([m['ig'] for m in maps], dim='sample')
-    fold = np.concatenate([np.full(m['occlusion'].sizes['sample'], f) for f, m in enumerate(maps)])
-    ds = xr.Dataset({'occ_d_mu': occ['d_mu'].transpose('sample', 'window', 'taxon'),
-                     'occ_d_mu_sd': occ['d_mu_sd'].transpose('sample', 'window', 'taxon'),
-                     'occ_d_sigma': occ['d_sigma'].transpose('sample', 'window', 'taxon'),
-                     'occ_d_nll': occ['d_nll'].transpose('sample', 'window', 'taxon'),
-                     'ig_density': ig['density'], 'ig_density_sd': ig['density_sd'],
-                     'ig_completeness_err': ig['completeness_err'], 'fold_index': ('sample', fold)})
-    if all(m['moana_jacobian'] is not None for m in maps):
-        J = np.concatenate([m['moana_jacobian'] for m in maps])
-        ds['moana_jacobian'] = (('sample', 'taxon', 'moana_wave'), J)
-        ds = ds.assign_coords(moana_wave=pl.moana_grid())
-    if all(m['lat'] is not None for m in maps):
-        ds['lat'] = ('sample', np.concatenate([m['lat'] for m in maps]))
-    if 'test_rows' in maps[0]:
-        ds['row'] = ('sample', np.concatenate([m['test_rows'] for m in maps]))
-    for v in ('occ_d_mu', 'ig_density'):
-        g = ds[v].assign_coords(fold=('sample', fold)).groupby('fold').mean('sample')
-        ds[v + '_fold'] = g.rename(fold='fold_id').drop_vars('fold_id', errors='ignore')
-    rnd = [m['randomization'] for m in maps if m.get('randomization')]
-    if rnd:
-        for t in TAXA:
-            ds.attrs[f'randomization_corr_{t}'] = float(np.nanmean([r[t] for r in rnd]))
-    return ds
-
-
-def stratify_by_latitude(ds, cfg=None):
-    """Mean maps per latitude band where n ≥ min_per_band.
-    Inputs: combine_maps Dataset, cfg. Outputs: Dataset (band, window/grid, taxon)."""
-    cfg = {**DEFAULT_ATTR, **(cfg or {})}
-    edges = np.asarray(cfg['lat_bands'])
-    band = np.digitize(ds['lat'].values, edges) - 1
-    keep = [b for b in np.unique(band) if np.sum(band == b) >= cfg['min_per_band']]
-    parts = []
-    for b in keep:
-        sel = ds.isel(sample=np.flatnonzero(band == b))
-        parts.append(xr.Dataset({'occ_d_mu': sel['occ_d_mu'].mean('sample'),
-                                 'ig_density': sel['ig_density'].mean('sample'),
-                                 'n': sel.sizes['sample']}).assign_coords(
-            band=f"{edges[b]:.0f}..{edges[b + 1]:.0f}"))
-    return xr.concat(parts, dim='band') if parts else None
+def pooling_attention(model, x, chunk=128):
+    """Seed-query pooling weights per token, averaged over heads (S2.7: a
+    diagnostic, not attribution). Inputs: model; x; chunk. Outputs: (B, T),
+    zero at padding, each row summing to 1."""
+    out = []
+    for a in range(0, len(x["sst"]), chunk):
+        xc = {k: v[a:a + chunk] for k, v in model_inputs(x).items()}
+        h = model.get_layer("token_mlp_2")(model.get_layer("token_mlp_1")(xc["tokens"]))
+        attn = model.get_layer("key_mask")(xc["mask"])
+        for b in range(model.cf_config["n_blocks"]):
+            h = model.get_layer(f"block_{b}")(h, attn, training=False)
+        h = model.get_layer("final_ln")(h)
+        _, scores = model.get_layer("pool")(h, attn, return_scores=True)
+        out.append(np.asarray(scores).mean(axis=1)[:, 0, :])
+    return np.concatenate(out) * x["mask"]

@@ -1,6 +1,39 @@
-# Lange et al. 2020, Optics Express 28, 25682 — Table 1 (hyperspectral, in situ) and Table 2 CTD-only rows.
-# REFERENCE ONLY: Lange's numbers are in-sample. Only the two Syn MAE values quoted in cf_design.md are filled;
-# transcribe the rest from the paper. bias/mae as multiplicative factors 10^mean(dlog10), r2 as published.
-table,configuration,taxon,metric,value,note
-1,in situ hyperspectral (CTD + underway FCM),syn,mae,1.27,quoted in cf_design.md Stage 5
-2,CTD-only retraining,syn,mae,1.37,quoted in cf_design.md Stage 5
+# Lange et al. 2020, Opt. Express 28(18), 25682, doi:10.1364/OE.398127. Transcribed by Stage 4 (S4.4, A6).
+# bias, mae: multiplicative, 10^mean(dlog10) and 10^mean|dlog10| (Eqs. 8-9). bias_approx = 1 where the paper prints "~1" (stored as 1.0).
+# r2: adjusted R2 (Eq. 10) for arrangement full_fit; r2_scale per the table captions (Pro untransformed, Syn and Peuk log10).
+# predictors: pcs = PCs only, pcs_sst = PCs + SST, chosen = the model the paper selected (Table 1 bold; Table 2 and 3 footnote a).
+# arrangement: full_fit = in-sample (Arrangement 1); cv_bootstrap = 80/20 resampling, 2000 permutations, n = held-out size (Arrangement 2);
+#   satellite_amt24 / satellite_amt20_22_23_25_28 = Aqua-MODIS 8-day composites (Arrangements 3 and 4); ctd_only_full_fit = Discussion section 4, CTD-only retraining, Syn only, n and R2 not given.
+source,arrangement,resolution,predictors,taxon,n,bias,bias_approx,mae,r2,r2_scale
+table1,full_fit,hyper,pcs,pro,73,1.13,0,1.49,0.42,linear
+table1,full_fit,hyper,pcs_sst,pro,73,1.08,0,1.31,0.82,linear
+table1,full_fit,hyper,pcs,syn,73,1.0,1,1.27,0.92,log10
+table1,full_fit,hyper,pcs_sst,syn,73,1.0,1,1.27,0.92,log10
+table1,full_fit,hyper,pcs,peuk,78,1.0,1,1.21,0.95,log10
+table1,full_fit,hyper,pcs_sst,peuk,78,1.0,1,1.21,0.95,log10
+table1,full_fit,multi,pcs,pro,73,1.09,0,1.46,0.50,linear
+table1,full_fit,multi,pcs_sst,pro,73,1.09,0,1.33,0.76,linear
+table1,full_fit,multi,pcs,syn,73,1.0,1,1.45,0.81,log10
+table1,full_fit,multi,pcs_sst,syn,73,1.0,1,1.45,0.81,log10
+table1,full_fit,multi,pcs,peuk,78,1.0,0,1.27,0.90,log10
+table1,full_fit,multi,pcs_sst,peuk,78,1.0,0,1.24,0.92,log10
+table2,full_fit,hyper,chosen,pro,73,1.08,0,1.31,0.82,linear
+table2,full_fit,hyper,chosen,syn,73,1.0,1,1.27,0.92,log10
+table2,full_fit,hyper,chosen,peuk,78,1.0,1,1.21,0.95,log10
+table2,full_fit,multi,chosen,pro,73,1.09,0,1.33,0.76,linear
+table2,full_fit,multi,chosen,syn,73,1.0,1,1.45,0.81,log10
+table2,full_fit,multi,chosen,peuk,78,1.0,0,1.24,0.92,log10
+table2,cv_bootstrap,hyper,chosen,pro,16,1.08,0,1.35,0.78,linear
+table2,cv_bootstrap,hyper,chosen,syn,16,1.0,1,1.36,0.85,log10
+table2,cv_bootstrap,hyper,chosen,peuk,16,1.0,1,1.26,0.92,log10
+table2,cv_bootstrap,multi,chosen,pro,16,1.11,0,1.38,0.74,linear
+table2,cv_bootstrap,multi,chosen,syn,16,1.01,0,1.50,0.74,log10
+table2,cv_bootstrap,multi,chosen,peuk,16,0.94,0,1.39,0.76,log10
+table3,satellite_amt24,multi,chosen,pro,60,1.09,0,1.37,0.58,linear
+table3,satellite_amt24,multi,chosen,syn,68,0.62,0,2.04,0.50,log10
+table3,satellite_amt24,multi,chosen,peuk,65,0.91,0,1.28,0.92,log10
+table3,satellite_amt20_22_23_25_28,multi,chosen,pro,113,1.75,0,2.26,0.54,linear
+table3,satellite_amt20_22_23_25_28,multi,chosen,syn,120,0.93,0,2.20,0.40,log10
+table3,satellite_amt20_22_23_25_28,multi,chosen,peuk,120,1.05,0,1.53,0.60,log10
+discussion,ctd_only_full_fit,hyper,chosen,syn,,0.84,0,1.37,,log10
+discussion,ctd_only_full_fit,multi,chosen,syn,,0.71,0,1.67,,log10

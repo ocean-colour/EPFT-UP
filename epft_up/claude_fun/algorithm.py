@@ -1,754 +1,653 @@
-"""Claude Fun model: tokenisation, standardisation, set encoder, Bayesian head
-(cf_design.md §5–6).
+"""Claude Fun model (cf_design.md, S2.2-S2.6). Owned by Stage 2.
 
-Input: a set of per-band tokens (λ, Rrs, σ_Rrs) of any length and grid, plus
-SST. Output: a joint Gaussian over log10(cells mL⁻¹) of Pro, Syn and Peuk with
-a 3×3 covariance Σ = D R D.
+Step 2: tokenisation and the lambda encoding. Step 3: set encoder, Bayesian
+head and covariance construction (build_model). Step 4: labels and loss
+(prepare_labels, gaussian_nll, elbo_loss). Step 5: predict, save_model,
+load_model. Each band becomes one
+token (r, u, Fourier(lambda)); a spectrum is a variable-length set of tokens,
+padded per batch with a boolean mask. Nothing here depends on the number of
+bands or their order.
 
-State is plain dicts: a *model* is ``{'cfg', 'stats', 'encoder', 'head'}``
-where encoder and head are custom Keras layers (the one permitted class
-exception, §6.5/§9). A *spectra set* is ``{'wave', 'rrs', 'sigma'}`` (lists of
-1-D arrays, one per sample, any grid) plus ``'sst'`` (n,).
+Standardisation dict (consumed here, fitted by Stage 3 per fold; A4.2):
+    s_R       float  global Rrs scale, sr-1 (training-fold median Rrs over all
+                     bands and samples in the model range)
+    sst_mean, sst_std            float, degC (training fold)
+    y_mean, y_std                3-lists, log10(cells mL-1), order pro, syn, peuk
 """
-
-import copy
 import json
 import os
 
-import numpy as np
-import tensorflow as tf
 import keras
+import numpy as np
 import xarray as xr
-from scipy.special import log_ndtr
+from keras import ops
 
-from epft_up.claude_fun.io import TAXA
+from epft_up.claude_fun.contract import check_contract
 
 DEFAULT_MODEL = {
-    # ---- input (§5) -----------------------------------------------------------
-    'wave_range_nm': (400.0, 700.0),      # native 400.5–698.0 nm = 86 bands
-    'n_fourier': 16,                       # 16 periods → 32 λ features
-    'fourier_period_nm': (5.0, 500.0),     # log-spaced
-    'lambda0_nm': 300.0,
-    'use_sst': True,
-    # ---- encoder (§6.1) ---------------------------------------------------------
-    'encoder': 'set',                      # 'set' | 'counterbin' (§8.3 ablation)
-    'd_model': 64, 'n_heads': 4, 'd_ff': 128, 'n_blocks': 2, 'dropout': 0.1,
-    'mc_dropout': False,                   # MC dropout in the encoder at prediction
-    'counterbin_step_nm': 1.0,             # fine grid of the counter-binning ablation
-    # ---- head (§6.2) ------------------------------------------------------------
-    'head_units': (64, 64),
-    'bayesian_head': True,                 # False → deterministic head, no KL (ablation)
-    'prior_sigma': 1.0,                    # p(w) = N(0, σ_w²)
-    'posterior_init_sigma': 0.01,          # initial q(w) standard deviation
-    'sigma_min': 0.01,                     # standardised units
-    'corr_mode': 'shared',                 # 'shared' | 'input' | 'diag'
-    'rho_max': 0.999,                      # |ρ| ≤ rho_max keeps R numerically PD
-    # ---- likelihood (§5.4, §6.3) ----------------------------------------------
-    'counting_noise': True,                # Σ_eff = Σ + diag(σ_count²)
-    # ---- prediction (§6.4) ----------------------------------------------------
-    'n_samples': 200,
+    # S2.2: model wavelength range, nm, both ends inclusive. On the AMT24
+    # 3.5 nm grid this keeps 400.5-698.0 nm (86 bands); 414-660 is the
+    # MOANA-parity ablation.
+    "wl_range_nm": (400.0, 700.0),
+    # S2.2: lambda encoding sin/cos(2*pi*(lambda - 300 nm)/P_k) for 16
+    # log-spaced periods P_k from 5 to 500 nm (32 features). Continuous in
+    # lambda, so any grid is valid input.
+    "lambda_ref_nm": 300.0,
+    "fourier_period_min_nm": 5.0,
+    "fourier_period_max_nm": 500.0,
+    "fourier_n_periods": 16,
+    # S2.3 set encoder (deterministic). Token MLP: features -> 64 -> 64 (GELU
+    # between; step-3 choice); 2 pre-LayerNorm transformer blocks; final
+    # LayerNorm (standard for pre-LN); attention pooling with one learned seed.
+    "d_model": 64,
+    "n_heads": 4,
+    "ff_dim": 128,
+    "n_blocks": 2,
+    "dropout": 0.1,              # on the residual branches (step-3 choice)
+    "mc_dropout": False,         # S2.3: dropout in the encoder at prediction
+    # S2.3 Bayesian head: two variational dense layers (64, GELU) and a
+    # variational output layer; local reparameterisation trick.
+    "head_units": (64, 64),
+    "prior_sigma": 1.0,          # S2.4 weight prior N(0, 1)
+    "posterior_init_std": 0.01,  # step-3 choice: initial posterior std
+    "sigma_min": 0.01,           # S2.3, standardised units
+    "corr_mode": "shared",       # "shared" | "input" | "diag" (S2.3)
+    # Step-3 choice: rho = rho_max * tanh(z), so R stays positive-definite in
+    # float32 at any z (tanh(z) rounds to exactly 1 for |z| > ~9). With all
+    # three |rho| at the cap, the smallest eigenvalue of R is 6.7e-5 at 0.99;
+    # at 0.9999 R is no longer positive-definite after rounding to float32.
+    "rho_max": 0.99,
+    "seed": 0,
+    # S2.2: Poisson counting noise sigma_count = (1/ln 10)/sqrt(n) in log10
+    # (S2.2 writes 0.434), added to the diagonal of Sigma for observed taxa
+    # with a known event count.
+    "counting_noise": True,
+    # S2.4: L = mean NLL + (beta / N) KL, N = independent labels in the fold.
+    "beta": 1.0,
+    # S2.4 optional linear KL warm-up, as a fraction of epochs. Step-4 choice:
+    # off by default; Stage 3 decides.
+    "kl_warmup_frac": 0.0,
 }
 
-LOG10E = float(np.log10(np.e))
-_LOG2PI = float(np.log(2 * np.pi))
+TAXA = ("pro", "syn", "peuk")
+
+# Per-token features: r = Rrs/s_R, u = sigma_Rrs/s_R, then the 32 Fourier
+# features. Column 0 (r) is the one integrated gradients differentiates (S2.7).
+SCALAR_FEATURES = ("r", "u")
 
 
-def config(**overrides):
-    """Deep copy of :data:`DEFAULT_MODEL` with overrides. Outputs: dict."""
-    cfg = copy.deepcopy(DEFAULT_MODEL)
-    unknown = set(overrides) - set(cfg)
-    if unknown:
-        raise KeyError(f"unknown model keys {sorted(unknown)}")
-    cfg.update(overrides)
-    return cfg
+def fourier_periods(cfg=DEFAULT_MODEL):
+    """Inputs: cfg. Outputs: (K,) log-spaced periods, nm (5 ... 500)."""
+    return np.geomspace(cfg["fourier_period_min_nm"], cfg["fourier_period_max_nm"],
+                        cfg["fourier_n_periods"])
 
 
-# ==========================================================================
-# Spectra sets, standardisation, tokens
-# ==========================================================================
-
-def spectra_from_dataset(ds, rows=None):
-    """Spectra set from a training-matrix / transfer dataset (median spectra).
-
-    Inputs: ds (pipeline dataset with rrs, sigma, sst, wavelength); rows.
-    Outputs: dict ``wave``, ``rrs``, ``sigma`` (lists of 1-D arrays, non-finite
-    bands dropped per sample) and ``sst`` (n,).
-    """
-    rows = np.arange(ds.sizes['sample']) if rows is None else np.asarray(rows)
-    w = ds['wavelength'].values
-    R, S = ds['rrs'].values[rows], ds['sigma'].values[rows]
-    out = {'wave': [], 'rrs': [], 'sigma': [], 'sst': ds['sst'].values[rows].astype(float)}
-    for r, s in zip(R, S):
-        ok = np.isfinite(r) & np.isfinite(s)
-        out['wave'].append(w[ok])
-        out['rrs'].append(r[ok])
-        out['sigma'].append(s[ok])
-    return out
+def fourier_features(wl, cfg=DEFAULT_MODEL):
+    """Lambda encoding (S2.2).
+    Inputs: wl, any shape, nm; cfg. Outputs: array of shape wl.shape + (2K,),
+    the K sines (short to long period) followed by the K cosines."""
+    phase = (2 * np.pi * (np.asarray(wl, float)[..., None] - cfg["lambda_ref_nm"])
+             / fourier_periods(cfg))
+    return np.concatenate([np.sin(phase), np.cos(phase)], axis=-1)
 
 
-def labels_from_dataset(ds, rows=None):
-    """Label arrays (log10 space) from a pipeline dataset.
-
-    Inputs: ds, rows. Outputs: dict ``y`` (n,3; log10 DL where censored, NaN
-    where missing), ``observed``, ``censored`` (n,3 bool), ``sigma_count``
-    (n,3; 0 unless observed).
-    """
-    rows = np.arange(ds.sizes['sample']) if rows is None else np.asarray(rows)
-    return {'y': ds['y_log10'].values[rows].astype(float),
-            'observed': ds['observed'].values[rows].astype(bool),
-            'censored': ds['censored'].values[rows].astype(bool),
-            'sigma_count': np.nan_to_num(ds['sigma_count'].values[rows].astype(float))}
+def token_feature_names(cfg=DEFAULT_MODEL):
+    """Inputs: cfg. Outputs: list of the per-token feature names, in column order."""
+    p = fourier_periods(cfg)
+    return (list(SCALAR_FEATURES) + [f"sin_P{x:.1f}" for x in p]
+            + [f"cos_P{x:.1f}" for x in p])
 
 
-def subset(spec, rows):
-    """Rows of a spectra set. Inputs: spec, rows. Outputs: spectra set."""
-    rows = np.asarray(rows)
-    return {'wave': [spec['wave'][i] for i in rows], 'rrs': [spec['rrs'][i] for i in rows],
-            'sigma': [spec['sigma'][i] for i in rows], 'sst': np.asarray(spec['sst'])[rows]}
+def n_token_features(cfg=DEFAULT_MODEL):
+    """Inputs: cfg. Outputs: int, features per token (2 + 2K = 34 by default)."""
+    return len(SCALAR_FEATURES) + 2 * cfg["fourier_n_periods"]
 
 
-def fit_stats(spec, labels, cfg):
-    """Training-fold standardisation statistics (§5.2–5.4).
-
-    ``s_R`` is one global scalar, the median Rrs over all in-range bands and
-    samples (no per-spectrum normalisation: magnitude carries biomass).
-
-    Inputs: spec, labels (training rows only), cfg.
-    Outputs: dict ``s_R``, ``sst_mean``, ``sst_sd``, ``y_mean``, ``y_sd`` (3,).
-    """
-    lo, hi = cfg['wave_range_nm']
-    vals = np.concatenate([r[(w >= lo) & (w <= hi)] for w, r in zip(spec['wave'], spec['rrs'])])
-    s_R = float(np.median(vals[np.isfinite(vals)]))
-    sst = np.asarray(spec['sst'], float)
-    y, o = labels['y'], labels['observed']
-    ym = np.array([np.mean(y[o[:, k], k]) for k in range(3)])
-    ys = np.array([np.std(y[o[:, k], k], ddof=1) if o[:, k].sum() > 1 else 1.0 for k in range(3)])
-    return {'s_R': s_R, 'sst_mean': float(np.nanmean(sst)),
-            'sst_sd': float(np.nanstd(sst, ddof=1)) if np.isfinite(sst).sum() > 1 else 1.0,
-            'y_mean': ym.tolist(), 'y_sd': np.where(ys > 0, ys, 1.0).tolist()}
+def spectrum_tokens(wl, rrs, sigma, s_R, cfg=DEFAULT_MODEL):
+    """Tokens of one spectrum: bands inside the model range with finite Rrs
+    and sigma. r and u use the single global scale s_R; there is no
+    per-spectrum normalisation, because absolute magnitude carries biomass
+    information (S2.2).
+    Inputs: wl, rrs, sigma (w,) arrays (nm, sr-1, sr-1); s_R (sr-1); cfg.
+    Outputs: (features (k, F), wl_kept (k,))."""
+    wl, rrs, sigma = (np.asarray(a, float) for a in (wl, rrs, sigma))
+    lo, hi = cfg["wl_range_nm"]
+    keep = (wl >= lo) & (wl <= hi) & np.isfinite(rrs) & np.isfinite(sigma)
+    feats = np.concatenate([(rrs[keep] / s_R)[:, None], (sigma[keep] / s_R)[:, None],
+                            fourier_features(wl[keep], cfg)], axis=1)
+    return feats, wl[keep]
 
 
-def fourier_features(wave, cfg):
-    """sin/cos(2π(λ−λ0)/P_k) for log-spaced P_k (§5.2). Continuous in λ.
-
-    Inputs: wave (n,), cfg. Outputs: (n, 2·n_fourier) float32.
-    """
-    p0, p1 = cfg['fourier_period_nm']
-    P = p0 * (p1 / p0) ** (np.arange(cfg['n_fourier']) / max(cfg['n_fourier'] - 1, 1))
-    a = 2 * np.pi * (np.asarray(wave, float)[:, None] - cfg['lambda0_nm']) / P[None, :]
-    return np.concatenate([np.sin(a), np.cos(a)], axis=1).astype(np.float32)
-
-
-def tokens(wave, rrs, sigma, stats, cfg):
-    """Per-band tokens [r, u, λ-features] inside the model's wavelength range.
-
-    r = Rrs/s_R, u = σ_Rrs/s_R (§5.2).
-    Inputs: wave, rrs, sigma (1-D), stats, cfg.
-    Outputs: (tokens (m, 2+2K) float32, wave_used (m,)).
-    """
-    lo, hi = cfg['wave_range_nm']
-    w = np.asarray(wave, float)
-    r = np.asarray(rrs, float)
-    s = np.asarray(sigma, float)
-    ok = (w >= lo) & (w <= hi) & np.isfinite(r) & np.isfinite(s)
-    w, r, s = w[ok], r[ok], s[ok]
-    t = np.concatenate([(r / stats['s_R'])[:, None], (s / stats['s_R'])[:, None],
-                        fourier_features(w, cfg)], axis=1).astype(np.float32)
-    return t, w
+def pad_tokens(feats_list, wl_list, pad_to=None):
+    """Pad variable-length token sets into one batch.
+    Inputs: feats_list (list of (k_i, F)); wl_list (list of (k_i,));
+    pad_to (int or None = longest set). Outputs: tokens (n, T, F) float32,
+    zeros at padding; mask (n, T) bool, True = real token; wavelength (n, T)
+    float, NaN at padding."""
+    n, F = len(feats_list), feats_list[0].shape[1]
+    T = max(f.shape[0] for f in feats_list) if pad_to is None else int(pad_to)
+    tokens = np.zeros((n, T, F), np.float32)
+    mask = np.zeros((n, T), bool)
+    wavelength = np.full((n, T), np.nan)
+    for i, (f, w) in enumerate(zip(feats_list, wl_list)):
+        if f.shape[0] > T:
+            raise ValueError(f"sample {i} has {f.shape[0]} tokens > pad_to={T}")
+        tokens[i, :f.shape[0]], mask[i, :f.shape[0]] = f, True
+        wavelength[i, :w.size] = w
+    return tokens, mask, wavelength
 
 
-def counterbin(wave, rrs, sigma, grid):
-    """Counter-binning onto a fixed fine grid (ablation input, §8.3).
-
-    Each input band owns the interval between the midpoints to its neighbours
-    (edge bands extend to the grid edges); every fine bin in that interval
-    takes the band's value with σ·sqrt(k), k = owned width / fine step, so
-    the band's information (Σ 1/σ²) is conserved, not duplicated.
-
-    Inputs: wave, rrs, sigma (1-D, sorted), grid (fine, regular).
-    Outputs: (rrs_fine, sigma_fine) on ``grid``.
-    """
-    w = np.asarray(wave, float)
-    edges = np.concatenate([[-np.inf], (w[1:] + w[:-1]) / 2, [np.inf]])
-    step = grid[1] - grid[0]
-    lo_g, hi_g = grid[0] - step / 2, grid[-1] + step / 2
-    width = np.minimum(edges[1:], hi_g) - np.maximum(edges[:-1], lo_g)
-    k = np.maximum(width / step, 1.0)
-    idx = np.clip(np.searchsorted(edges, grid, side='right') - 1, 0, w.size - 1)
-    return np.asarray(rrs)[idx], np.asarray(sigma)[idx] * np.sqrt(k[idx])
-
-
-def make_batch(spec, stats, cfg, rows=None, pad_to=None):
-    """Padded model inputs for a spectra set.
-
-    Inputs: spec, stats, cfg, rows (subset), pad_to (int; default the max
-    token count rounded up to a multiple of 32, which limits retracing).
-    Outputs: dict ``x`` (B,T,F) float32 tokens or (B, 2G) counter-binned
-    features, ``mask`` (B,T) bool, ``sst`` (B,1) float32 (standardised),
-    ``wave`` list of token wavelengths per sample.
-    """
-    rows = range(len(spec['rrs'])) if rows is None else rows
-    sst = np.asarray(spec['sst'], float)
-    z = ((sst - stats['sst_mean']) / stats['sst_sd']).astype(np.float32)
-    if cfg['encoder'] == 'counterbin':
-        lo, hi = cfg['wave_range_nm']
-        g = np.arange(lo, hi + 1e-9, cfg['counterbin_step_nm'])
-        X, W = [], []
-        for i in rows:
-            t, w = tokens(spec['wave'][i], spec['rrs'][i], spec['sigma'][i], stats, cfg)
-            r, s = counterbin(w, t[:, 0], t[:, 1], g)
-            X.append(np.concatenate([r, s]).astype(np.float32))
-            W.append(w)
-        return {'x': np.stack(X), 'mask': None, 'sst': z[list(rows)][:, None], 'wave': W}
-    toks, W = [], []
-    for i in rows:
-        t, w = tokens(spec['wave'][i], spec['rrs'][i], spec['sigma'][i], stats, cfg)
-        if t.shape[0] == 0:
-            raise ValueError(f"sample {i} has no bands in {cfg['wave_range_nm']}")
-        toks.append(t)
-        W.append(w)
-    T = int(32 * np.ceil(max(t.shape[0] for t in toks) / 32))
-    T = max(T, pad_to or 0)
-    F = toks[0].shape[1]
-    x = np.zeros((len(toks), T, F), np.float32)
-    m = np.zeros((len(toks), T), bool)
-    for i, t in enumerate(toks):
-        x[i, :t.shape[0]] = t
-        m[i, :t.shape[0]] = True
-    return {'x': x, 'mask': m, 'sst': z[list(rows)][:, None], 'wave': W}
+def prepare_inputs(ds, standardisation, cfg=DEFAULT_MODEL, pad_to=None):
+    """Model inputs from an A4.1 dataset.
+    Inputs: ds (A4.1 Dataset); standardisation (dict, see module docstring);
+    cfg; pad_to (int or None). Outputs: dict with 'tokens' (n, T, F) float32,
+    'mask' (n, T) bool, 'wavelength' (n, T) nm (NaN at padding) and 'sst'
+    (n, 1) float32, z-scored with the training-fold SST statistics.
+    Raises ValueError if any sample has no usable band in the model range or
+    a non-finite SST."""
+    check_contract(ds)
+    bad_sst = np.flatnonzero(~np.isfinite(ds["sst"].values))
+    if bad_sst.size:
+        raise ValueError(f"samples with non-finite SST: {bad_sst.tolist()}")
+    wl, s_R = ds["wavelength"].values, standardisation["s_R"]
+    rrs, sig = ds["rrs"].values, ds["sigma_rrs"].values
+    pairs = [spectrum_tokens(wl, rrs[i], sig[i], s_R, cfg) for i in range(len(rrs))]
+    empty = [i for i, (f, _) in enumerate(pairs) if f.shape[0] == 0]
+    if empty:
+        raise ValueError(f"samples with no usable band in {cfg['wl_range_nm']} nm: {empty}")
+    tokens, mask, wavelength = pad_tokens([f for f, _ in pairs], [w for _, w in pairs], pad_to)
+    sst = (ds["sst"].values - standardisation["sst_mean"]) / standardisation["sst_std"]
+    return {"tokens": tokens, "mask": mask, "wavelength": wavelength,
+            "sst": sst.astype(np.float32)[:, None]}
 
 
-def standardise_labels(labels, stats, counting_noise=True):
-    """Labels in standardised log space for the NLL.
 
-    Inputs: labels (labels_from_dataset), stats, counting_noise (bool).
-    Outputs: dict ``y`` (n,3; censored entries hold the standardised log10 DL
-    threshold; missing → 0), ``obs``, ``cens`` (float masks), ``cvar``
-    (σ_count² in standardised units; 0 unless observed and enabled).
-    """
-    m, s = np.asarray(stats['y_mean']), np.asarray(stats['y_sd'])
-    y = (np.nan_to_num(labels['y']) - m) / s
-    obs = labels['observed'].astype(np.float32)
-    cens = labels['censored'].astype(np.float32)
-    cv = (labels['sigma_count'] / s) ** 2 * obs if counting_noise else np.zeros_like(obs)
-    return {'y': np.where((obs + cens) > 0, y, 0.0).astype(np.float32), 'obs': obs,
-            'cens': cens, 'cvar': cv.astype(np.float32)}
+# --- Step 3: layers ---------------------------------------------------------
+# Custom Keras layers are the one permitted exception to "methods, not
+# classes" (A5, S2.6).
+
+def _softplus_inv(y):
+    """Inputs: y > 0. Outputs: x with softplus(x) = y."""
+    return float(np.log(np.expm1(y)))
 
 
-# ==========================================================================
-# Custom Keras layers (the permitted class exception, §6.5)
-# ==========================================================================
+def gaussian_kl(mu, sigma, prior_sigma):
+    """KL( N(mu, sigma^2) || N(0, prior_sigma^2) ), summed over all entries.
+    Inputs: tensors mu, sigma; float prior_sigma. Outputs: scalar tensor."""
+    s2, p2 = ops.square(sigma), prior_sigma ** 2
+    return ops.sum(ops.log(prior_sigma / sigma) + (s2 + ops.square(mu)) / (2 * p2) - 0.5)
 
-def _softplus_inv(x):
-    return float(np.log(np.expm1(x)))
+
+class KeyMask(keras.layers.Layer):
+    """Boolean token mask (B, T) -> attention mask over keys (B, 1, T)."""
+
+    def call(self, mask):
+        return ops.expand_dims(ops.cast(mask, "bool"), 1)
 
 
-@keras.saving.register_keras_serializable('claude_fun')
+class TransformerBlock(keras.layers.Layer):
+    """Pre-LayerNorm encoder block (S2.3): x + Drop(MHA(LN x)), then
+    x + Drop(FFN(LN x)). Masked attention: padded tokens are never keys."""
+
+    def __init__(self, d_model, n_heads, ff_dim, dropout, **kw):
+        super().__init__(**kw)
+        self.ln1, self.ln2 = keras.layers.LayerNormalization(), keras.layers.LayerNormalization()
+        self.mha = keras.layers.MultiHeadAttention(n_heads, d_model // n_heads)
+        self.ff1 = keras.layers.Dense(ff_dim, activation="gelu")
+        self.ff2 = keras.layers.Dense(d_model)
+        self.drop1, self.drop2 = keras.layers.Dropout(dropout), keras.layers.Dropout(dropout)
+
+    def call(self, x, attn_mask, training=None):
+        y = self.ln1(x)
+        x = x + self.drop1(self.mha(y, y, attention_mask=attn_mask), training=training)
+        y = self.ff2(self.ff1(self.ln2(x)))
+        return x + self.drop2(y, training=training)
+
+
+class SeedPooling(keras.layers.Layer):
+    """Attention pooling (S2.3): one learned seed query attends over the
+    tokens. Outputs (B, d_model); the attention weights are kept for the
+    diagnostic of S2.7 (not attribution)."""
+
+    def __init__(self, d_model, n_heads, **kw):
+        super().__init__(**kw)
+        self.d_model = d_model
+        self.mha = keras.layers.MultiHeadAttention(n_heads, d_model // n_heads)
+
+    def build(self, input_shape):
+        self.seed_query = self.add_weight(shape=(1, 1, self.d_model), name="seed_query",
+                                          initializer="glorot_uniform")
+
+    def call(self, x, attn_mask, return_scores=False):
+        q = ops.broadcast_to(self.seed_query, (ops.shape(x)[0], 1, self.d_model))
+        out, scores = self.mha(q, x, attention_mask=attn_mask, return_attention_scores=True)
+        return (out[:, 0], scores) if return_scores else out[:, 0]
+
+
 class VariationalDense(keras.layers.Layer):
-    """Dense layer with a mean-field Gaussian posterior over weights and biases.
+    """Dense layer with a mean-field Gaussian posterior over weights and
+    biases (S2.3), sampled with the local reparameterisation trick: the
+    pre-activation is drawn from N(x W_mu + b_mu, x^2 sigma_W^2 + sigma_b^2),
+    a fresh draw per example and call. sample_flag = 0 uses the posterior
+    means (deterministic; for tests and diagnostics)."""
 
-    Modes: ``'lrt'`` (local reparameterisation: per-example pre-activation
-    noise, used in training), ``'sample'`` (one weight draw shared by the batch,
-    from a stateless seed — used for prediction and attribution so a draw is a
-    fixed function), ``'mean'`` (posterior means). With ``bayesian=False``
-    the layer is an ordinary Dense layer and its KL is zero.
-    """
-
-    def __init__(self, units, activation=None, prior_sigma=1.0, init_sigma=0.01,
-                 bayesian=True, **kw):
+    def __init__(self, units, activation=None, prior_sigma=1.0, init_std=0.01,
+                 bias_init=None, seed=0, **kw):
         super().__init__(**kw)
-        self.units = int(units)
-        self.activation = keras.activations.get(activation)
-        self.prior_sigma = float(prior_sigma)
-        self.init_sigma = float(init_sigma)
-        self.bayesian = bool(bayesian)
+        self.units, self.activation = units, keras.activations.get(activation)
+        self.prior_sigma, self.init_std = prior_sigma, init_std
+        self.bias_init = np.zeros(units) if bias_init is None else np.asarray(bias_init, float)
+        self.noise_seed = keras.random.SeedGenerator(seed)
 
     def build(self, input_shape):
-        d = int(input_shape[-1])
-        self.w_mu = self.add_weight(name='w_mu', shape=(d, self.units), initializer='glorot_uniform')
-        self.b_mu = self.add_weight(name='b_mu', shape=(self.units,), initializer='zeros')
-        if self.bayesian:
-            c = keras.initializers.Constant(_softplus_inv(self.init_sigma))
-            self.w_rho = self.add_weight(name='w_rho', shape=(d, self.units), initializer=c)
-            self.b_rho = self.add_weight(name='b_rho', shape=(self.units,), initializer=c)
+        n_in, rho0 = input_shape[-1], keras.initializers.Constant(_softplus_inv(self.init_std))
+        self.kernel_mu = self.add_weight(shape=(n_in, self.units), name="kernel_mu",
+                                         initializer="glorot_uniform")
+        self.kernel_rho = self.add_weight(shape=(n_in, self.units), name="kernel_rho",
+                                          initializer=rho0)
+        self.bias_mu = self.add_weight(shape=(self.units,), name="bias_mu",
+                                       initializer=keras.initializers.Constant(self.bias_init))
+        self.bias_rho = self.add_weight(shape=(self.units,), name="bias_rho", initializer=rho0)
+        self.sample_flag = self.add_weight(shape=(), name="sample_flag", initializer="ones",
+                                           trainable=False)
 
-    def call(self, x, mode='lrt', seed=None):
-        if not self.bayesian or mode == 'mean':
-            return self.activation(tf.matmul(x, self.w_mu) + self.b_mu)
-        ws, bs = tf.nn.softplus(self.w_rho), tf.nn.softplus(self.b_rho)
-        if mode == 'lrt':
-            m = tf.matmul(x, self.w_mu) + self.b_mu
-            v = tf.matmul(tf.square(x), tf.square(ws)) + tf.square(bs)
-            return self.activation(m + tf.sqrt(v + 1e-12) * tf.random.normal(tf.shape(m)))
-        if mode == 'sample':
-            s1 = tf.cast(seed, tf.int32)
-            ew = tf.random.stateless_normal(tf.shape(self.w_mu), seed=s1)
-            eb = tf.random.stateless_normal(tf.shape(self.b_mu), seed=s1 + [0, 7919])
-            return self.activation(tf.matmul(x, self.w_mu + ws * ew) + self.b_mu + bs * eb)
-        raise ValueError(mode)
+    def call(self, x):
+        m = ops.matmul(x, self.kernel_mu) + self.bias_mu
+        v = (ops.matmul(ops.square(x), ops.square(ops.softplus(self.kernel_rho)))
+             + ops.square(ops.softplus(self.bias_rho)))
+        eps = keras.random.normal(ops.shape(m), seed=self.noise_seed)
+        return self.activation(m + self.sample_flag * ops.sqrt(v) * eps)
 
     def kl(self):
-        """KL(q‖p) with p = N(0, σ_w²), summed over weights and biases."""
-        if not self.bayesian:
-            return tf.constant(0.0)
-        out = 0.0
-        p2 = self.prior_sigma ** 2
-        for mu, rho in ((self.w_mu, self.w_rho), (self.b_mu, self.b_rho)):
-            s = tf.nn.softplus(rho)
-            out += tf.reduce_sum(tf.math.log(self.prior_sigma / s)
-                                 + (tf.square(s) + tf.square(mu)) / (2 * p2) - 0.5)
-        return out
-
-    def get_config(self):
-        c = super().get_config()
-        c.update(units=self.units, activation=keras.activations.serialize(self.activation),
-                 prior_sigma=self.prior_sigma, init_sigma=self.init_sigma, bayesian=self.bayesian)
-        return c
+        """Outputs: scalar KL(q || p) of this layer's weights and biases."""
+        return (gaussian_kl(self.kernel_mu, ops.softplus(self.kernel_rho), self.prior_sigma)
+                + gaussian_kl(self.bias_mu, ops.softplus(self.bias_rho), self.prior_sigma))
 
 
-@keras.saving.register_keras_serializable('claude_fun')
-class SharedCorr(keras.layers.Layer):
-    """Three variational parameters z (no input dependence) for the global
-    correlation structure of ``corr_mode='shared'``; same prior as the head."""
+class VariationalBias(keras.layers.Layer):
+    """Input-independent variational parameters (the shared-mode z of S2.3):
+    k values with a mean-field Gaussian posterior and the same N(0, 1)
+    weight prior; one draw per example. Called on any (B, ...) tensor only
+    to get the batch size."""
 
-    def __init__(self, prior_sigma=1.0, init_sigma=0.01, bayesian=True, **kw):
+    def __init__(self, k, prior_sigma=1.0, init_std=0.01, seed=0, **kw):
         super().__init__(**kw)
-        self.prior_sigma, self.init_sigma, self.bayesian = float(prior_sigma), float(init_sigma), bool(bayesian)
+        self.k, self.prior_sigma, self.init_std = k, prior_sigma, init_std
+        self.noise_seed = keras.random.SeedGenerator(seed)
 
-    def build(self, input_shape=None):
-        self.z_mu = self.add_weight(name='z_mu', shape=(3,), initializer='zeros')
-        if self.bayesian:
-            self.z_rho = self.add_weight(name='z_rho', shape=(3,),
-                                         initializer=keras.initializers.Constant(_softplus_inv(self.init_sigma)))
+    def build(self, input_shape):
+        rho0 = keras.initializers.Constant(_softplus_inv(self.init_std))
+        self.mu = self.add_weight(shape=(self.k,), name="mu", initializer="zeros")
+        self.rho = self.add_weight(shape=(self.k,), name="rho", initializer=rho0)
+        self.sample_flag = self.add_weight(shape=(), name="sample_flag", initializer="ones",
+                                           trainable=False)
 
-    def call(self, mode='lrt', seed=None):
-        if not self.bayesian or mode == 'mean':
-            return self.z_mu
-        s = tf.nn.softplus(self.z_rho)
-        if mode == 'sample':
-            e = tf.random.stateless_normal((3,), seed=tf.cast(seed, tf.int32) + [0, 104729])
+    def call(self, x):
+        eps = keras.random.normal((ops.shape(x)[0], self.k), seed=self.noise_seed)
+        return self.mu + self.sample_flag * ops.softplus(self.rho) * eps
+
+    def kl(self):
+        """Outputs: scalar KL(q || p) of the k parameters."""
+        return gaussian_kl(self.mu, ops.softplus(self.rho), self.prior_sigma)
+
+
+def corr_cholesky_from_z(z, rho_max):
+    """Cholesky factor L of the 3x3 correlation matrix R = L L^T from the
+    canonical partial correlations rho12 = c tanh z1, rho13 = c tanh z2,
+    rho23|1 = c tanh z3 (S2.3; c = rho_max). Valid (positive-definite) for
+    any z. Inputs: z (B, 3). Outputs: (B, 3, 3) lower-triangular."""
+    r = rho_max * ops.tanh(z)
+    r12, r13, r231 = r[:, 0], r[:, 1], r[:, 2]
+    zero, one = ops.zeros_like(r12), ops.ones_like(r12)
+    c12, c13 = ops.sqrt(1 - ops.square(r12)), ops.sqrt(1 - ops.square(r13))
+    c231 = ops.sqrt(1 - ops.square(r231))
+    rows = [ops.stack([one, zero, zero], axis=-1),
+            ops.stack([r12, c12, zero], axis=-1),
+            ops.stack([r13, r231 * c13, c13 * c231], axis=-1)]
+    return ops.stack(rows, axis=1)
+
+
+class GaussianOutput(keras.layers.Layer):
+    """Raw head outputs -> mu (B, 3), sigma (B, 3) = softplus(s) + sigma_min,
+    and corr_chol (B, 3, 3), the Cholesky factor of R (S2.3). z comes from
+    the shared VariationalBias ("shared"), from raw[:, 6:9] ("input"), or
+    R = I ("diag")."""
+
+    def __init__(self, corr_mode, sigma_min, rho_max, **kw):
+        super().__init__(**kw)
+        self.corr_mode, self.sigma_min, self.rho_max = corr_mode, sigma_min, rho_max
+
+    def call(self, raw, z=None):
+        mu, sigma = raw[:, :3], ops.softplus(raw[:, 3:6]) + self.sigma_min
+        if self.corr_mode == "input":
+            z = raw[:, 6:9]
+        if self.corr_mode == "diag":
+            chol = ops.broadcast_to(ops.eye(3), (ops.shape(raw)[0], 3, 3))
         else:
-            e = tf.random.normal((3,))
-        return self.z_mu + s * e
-
-    def kl(self):
-        if not self.bayesian:
-            return tf.constant(0.0)
-        s = tf.nn.softplus(self.z_rho)
-        p2 = self.prior_sigma ** 2
-        return tf.reduce_sum(tf.math.log(self.prior_sigma / s)
-                             + (tf.square(s) + tf.square(self.z_mu)) / (2 * p2) - 0.5)
+            chol = corr_cholesky_from_z(z, self.rho_max)
+        return {"mu": mu, "sigma": sigma, "corr_chol": chol}
 
 
-@keras.saving.register_keras_serializable('claude_fun')
-class SetEncoder(keras.layers.Layer):
-    """Token MLP → pre-LN transformer blocks with masked attention → attention
-    pooling with one learned seed query (§6.1). Permutation-invariant: there is
-    no positional encoding beyond the λ features."""
+# --- Step 3: model assembly --------------------------------------------------
 
-    def __init__(self, d_model=64, n_heads=4, d_ff=128, n_blocks=2, dropout=0.1, **kw):
-        super().__init__(**kw)
-        self.d, self.h, self.ff, self.nb, self.p = d_model, n_heads, d_ff, n_blocks, dropout
-        self.tok1 = keras.layers.Dense(d_model, activation='gelu')
-        self.tok2 = keras.layers.Dense(d_model)
-        self.blocks = []
-        for _ in range(n_blocks):
-            self.blocks.append({
-                'ln1': keras.layers.LayerNormalization(epsilon=1e-5),
-                'att': keras.layers.MultiHeadAttention(n_heads, d_model // n_heads, dropout=dropout),
-                'dr1': keras.layers.Dropout(dropout),
-                'ln2': keras.layers.LayerNormalization(epsilon=1e-5),
-                'ff1': keras.layers.Dense(d_ff, activation='gelu'),
-                'ff2': keras.layers.Dense(d_model),
-                'dr2': keras.layers.Dropout(dropout)})
-        self.ln_out = keras.layers.LayerNormalization(epsilon=1e-5)
-        self.pool = keras.layers.MultiHeadAttention(n_heads, d_model // n_heads)
-
-    def build(self, input_shape):
-        self.seed_query = self.add_weight(name='seed_query', shape=(1, 1, self.d),
-                                          initializer='glorot_uniform')
-
-    def call(self, x, mask, training=False):
-        mask = tf.cast(mask, tf.bool)
-        h = self.tok2(self.tok1(x))
-        am = tf.logical_and(mask[:, :, None], mask[:, None, :])
-        # padded query rows get a self-edge only, so their softmax is defined
-        am = tf.logical_or(am, tf.eye(tf.shape(x)[1], batch_shape=[tf.shape(x)[0]], dtype=tf.bool))
-        for b in self.blocks:
-            a = b['att'](b['ln1'](h), b['ln1'](h), attention_mask=am, training=training)
-            h = h + b['dr1'](a, training=training)
-            h = h + b['dr2'](b['ff2'](b['ff1'](b['ln2'](h))), training=training)
-        h = self.ln_out(h)
-        q = tf.tile(self.seed_query, [tf.shape(x)[0], 1, 1])
-        out, sc = self.pool(q, h, attention_mask=mask[:, None, :], return_attention_scores=True,
-                            training=training)
-        return out[:, 0, :], tf.reduce_mean(sc[:, :, 0, :], axis=1)
+def _encoder(tokens, mask, cfg):
+    """Token MLP -> transformer blocks -> final LN -> seed pooling.
+    Inputs: symbolic tokens (B, T, F), mask (B, T); cfg. Outputs: h (B, d)."""
+    d = cfg["d_model"]
+    x = keras.layers.Dense(d, activation="gelu", name="token_mlp_1")(tokens)
+    x = keras.layers.Dense(d, name="token_mlp_2")(x)
+    attn = KeyMask(name="key_mask")(mask)
+    for b in range(cfg["n_blocks"]):
+        x = TransformerBlock(d, cfg["n_heads"], cfg["ff_dim"], cfg["dropout"],
+                             name=f"block_{b}")(x, attn, training=True if cfg["mc_dropout"] else None)
+    x = keras.layers.LayerNormalization(name="final_ln")(x)
+    return SeedPooling(d, cfg["n_heads"], name="pool")(x, attn)
 
 
-@keras.saving.register_keras_serializable('claude_fun')
-class GridEncoder(keras.layers.Layer):
-    """Counter-binning ablation encoder: fixed fine grid of (r, u) → Dense(d)."""
-
-    def __init__(self, d_model=64, **kw):
-        super().__init__(**kw)
-        self.d = d_model
-        self.dense = keras.layers.Dense(d_model, activation='gelu')
-
-    def call(self, x, mask=None, training=False):
-        h = self.dense(x)
-        return h, tf.zeros((tf.shape(x)[0], 1))
-
-
-@keras.saving.register_keras_serializable('claude_fun')
-class BayesHead(keras.layers.Layer):
-    """Two variational dense layers (GELU) and a variational output layer
-    giving μ_k, s_k (σ_k = softplus(s_k) + σ_min) and, for corr_mode='input',
-    z per sample; 'shared' uses :class:`SharedCorr` (§6.2)."""
-
-    def __init__(self, units=(64, 64), corr_mode='shared', prior_sigma=1.0, init_sigma=0.01,
-                 bayesian=True, **kw):
-        super().__init__(**kw)
-        self.corr_mode = corr_mode
-        kw2 = dict(prior_sigma=prior_sigma, init_sigma=init_sigma, bayesian=bayesian)
-        self.hidden = [VariationalDense(u, activation='gelu', **kw2) for u in units]
-        n_out = 9 if corr_mode == 'input' else 6
-        self.out = VariationalDense(n_out, **kw2)
-        self.corr = SharedCorr(**kw2) if corr_mode == 'shared' else None
-
-    def call(self, x, mode='lrt', seed=None):
-        for i, layer in enumerate(self.hidden):
-            x = layer(x, mode=mode, seed=None if seed is None else seed + [0, 31 * (i + 1)])
-        o = self.out(x, mode=mode, seed=None if seed is None else seed + [0, 997])
-        if self.corr_mode == 'input':
-            z = o[:, 6:9]
-        elif self.corr_mode == 'shared':
-            z = tf.tile(self.corr(mode=mode, seed=seed)[None, :], [tf.shape(o)[0], 1])
-        else:
-            z = None
-        return o[:, :3], o[:, 3:6], z
-
-    def kl(self):
-        k = tf.add_n([l.kl() for l in self.hidden + [self.out]])
-        return k + (self.corr.kl() if self.corr is not None else 0.0)
-
-    def build(self, input_shape):
-        if self.corr is not None:
-            self.corr.build()
+def _head(h, sst, cfg):
+    """[h, SST] -> variational dense layers -> GaussianOutput.
+    Inputs: symbolic h (B, d), sst (B, 1); cfg. Outputs: dict of tensors."""
+    kw = {"prior_sigma": cfg["prior_sigma"], "init_std": cfg["posterior_init_std"]}
+    x = keras.layers.Concatenate(name="h_sst")([h, sst])
+    for i, u in enumerate(cfg["head_units"]):
+        x = VariationalDense(u, "gelu", seed=cfg["seed"] + 1 + i, name=f"head_{i}", **kw)(x)
+    n_raw = 9 if cfg["corr_mode"] == "input" else 6
+    # Initial output: mu = 0 and sigma = 1 in standardised units.
+    b0 = np.zeros(n_raw)
+    b0[3:6] = _softplus_inv(1.0 - cfg["sigma_min"])
+    raw = VariationalDense(n_raw, None, bias_init=b0, seed=cfg["seed"] + 10,
+                           name="head_out", **kw)(x)
+    out_layer = GaussianOutput(cfg["corr_mode"], cfg["sigma_min"], cfg["rho_max"], name="gauss")
+    if cfg["corr_mode"] == "shared":
+        z = VariationalBias(3, seed=cfg["seed"] + 11, name="corr_z", **kw)(raw)
+        return out_layer(raw, z)
+    return out_layer(raw)
 
 
-# ==========================================================================
-# Model assembly and forward pass
-# ==========================================================================
-
-def build_model(cfg=None, stats=None, n_features=None):
-    """Create a model dict and build its weights with a dummy pass.
-
-    Inputs: cfg (DEFAULT_MODEL-like), stats (fit_stats), n_features (token or
-    flattened grid width; inferred from cfg if None).
-    Outputs: dict ``cfg``, ``stats``, ``encoder``, ``head``.
-    """
-    cfg = copy.deepcopy(cfg or DEFAULT_MODEL)
-    if cfg['encoder'] == 'set':
-        enc = SetEncoder(cfg['d_model'], cfg['n_heads'], cfg['d_ff'], cfg['n_blocks'], cfg['dropout'])
-        F = n_features or 2 + 2 * cfg['n_fourier']
-        enc(tf.zeros((1, 4, F)), tf.ones((1, 4), tf.bool))
-    elif cfg['encoder'] == 'counterbin':
-        lo, hi = cfg['wave_range_nm']
-        G = np.arange(lo, hi + 1e-9, cfg['counterbin_step_nm']).size
-        enc = GridEncoder(cfg['d_model'])
-        enc(tf.zeros((1, n_features or 2 * G)))
-    else:
-        raise ValueError(f"encoder must be 'set' or 'counterbin', got {cfg['encoder']!r}")
-    if cfg['corr_mode'] not in ('shared', 'input', 'diag'):
+def build_model(config=DEFAULT_MODEL):
+    """Build the Claude Fun model (S2.3). Weights are initialised from
+    config['seed'], so the same config gives the same model.
+    Inputs: config (DEFAULT_MODEL-like dict). Outputs: keras.Model taking
+    {'tokens', 'mask', 'sst'} (as from prepare_inputs) and returning
+    {'mu', 'sigma', 'corr_chol'}, all in standardised label units."""
+    cfg = dict(config)
+    if cfg["corr_mode"] not in ("shared", "input", "diag"):
         raise ValueError(f"corr_mode {cfg['corr_mode']!r}")
-    head = BayesHead(cfg['head_units'], cfg['corr_mode'], cfg['prior_sigma'],
-                     cfg['posterior_init_sigma'], cfg['bayesian_head'])
-    head(tf.zeros((1, cfg['d_model'] + int(cfg['use_sst']))), mode='mean')
-    return {'cfg': cfg, 'stats': stats, 'encoder': enc, 'head': head}
+    keras.utils.set_random_seed(cfg["seed"])
+    inputs = {"tokens": keras.Input((None, n_token_features(cfg)), name="tokens"),
+              "mask": keras.Input((None,), dtype="bool", name="mask"),
+              "sst": keras.Input((1,), name="sst")}
+    h = _encoder(inputs["tokens"], inputs["mask"], cfg)
+    out = _head(h, inputs["sst"], cfg)
+    model = keras.Model(inputs, out, name="claude_fun")
+    model.cf_config = cfg          # read by predict, save_model
+    return model
 
 
-def trainable_variables(model):
-    """All trainable variables of the encoder and head."""
-    return model['encoder'].trainable_variables + model['head'].trainable_variables
+def variational_layers(model):
+    """Inputs: model. Outputs: list of its VariationalDense/VariationalBias layers."""
+    return [l for l in model.layers if isinstance(l, (VariationalDense, VariationalBias))]
 
 
-def kl(model):
-    """KL(q(w)‖p(w)) of the head (the encoder is deterministic, §6.2)."""
-    return model['head'].kl()
+def set_weight_sampling(model, on):
+    """Switch weight sampling on (posterior draws) or off (posterior means).
+    Inputs: model; bool. Outputs: None."""
+    for layer in variational_layers(model):
+        layer.sample_flag.assign(1.0 if on else 0.0)
 
 
-def corr_cholesky(z, rho_max=0.999):
-    """Cholesky factor of a 3×3 correlation matrix from canonical partial
-    correlations ρ12 = tanh(z1), ρ13 = tanh(z2), ρ23|1 = tanh(z3) (§6.2);
-    valid (positive-definite) for any z. Works for tf tensors and numpy.
-
-    Inputs: z (B,3) or None (→ identity). Outputs: L (B,3,3) with R = L Lᵀ.
-    """
-    if isinstance(z, np.ndarray):
-        t = rho_max * np.tanh(z)
-        r12, r13, r23 = t[:, 0], t[:, 1], t[:, 2]
-        c12, c13, c23 = np.sqrt(1 - r12 ** 2), np.sqrt(1 - r13 ** 2), np.sqrt(1 - r23 ** 2)
-        L = np.zeros((z.shape[0], 3, 3))
-        L[:, 0, 0] = 1
-        L[:, 1, 0], L[:, 1, 1] = r12, c12
-        L[:, 2, 0], L[:, 2, 1], L[:, 2, 2] = r13, r23 * c13, c13 * c23
-        return L
-    t = rho_max * tf.tanh(z)
-    r12, r13, r23 = t[:, 0], t[:, 1], t[:, 2]
-    c12, c13, c23 = tf.sqrt(1 - r12 ** 2), tf.sqrt(1 - r13 ** 2), tf.sqrt(1 - r23 ** 2)
-    o, zz = tf.ones_like(r12), tf.zeros_like(r12)
-    return tf.stack([tf.stack([o, zz, zz], -1), tf.stack([r12, c12, zz], -1),
-                     tf.stack([r13, r23 * c13, c13 * c23], -1)], axis=1)
+def model_kl(model):
+    """Inputs: model. Outputs: scalar tensor, total KL over the head (S2.4)."""
+    return sum(layer.kl() for layer in variational_layers(model))
 
 
-def encode(model, batch, training=False):
-    """Encoder pass. Inputs: model, batch (make_batch). Outputs: (h, attn)."""
-    if model['cfg']['encoder'] == 'counterbin':
-        return model['encoder'](tf.convert_to_tensor(batch['x']), training=training)
-    return model['encoder'](tf.convert_to_tensor(batch['x']), tf.convert_to_tensor(batch['mask']),
-                            training=training)
+def covariance(sigma, corr_chol):
+    """Sigma = D R D with D = diag(sigma), R = L L^T (S2.3).
+    Inputs: sigma (B, 3), corr_chol (B, 3, 3). Outputs: (B, 3, 3)."""
+    chol = ops.expand_dims(sigma, -1) * corr_chol          # D L, Cholesky of Sigma
+    return ops.matmul(chol, ops.transpose(chol, (0, 2, 1)))
 
 
-def head_forward(model, h, sst, mode='lrt', seed=None):
-    """Head pass from pooled features.
-
-    Inputs: model, h (B,d), sst (B,1) standardised, mode, seed ([2] int for
-    'sample').
-    Outputs: (mu (B,3), sigma (B,3), L (B,3,3)) in standardised log space.
-    """
-    cfg = model['cfg']
-    x = tf.concat([h, tf.cast(sst, h.dtype)], axis=1) if cfg['use_sst'] else h
-    sd = None if seed is None else tf.constant(seed, tf.int32) if not tf.is_tensor(seed) else seed
-    mu, s, z = model['head'](x, mode=mode, seed=sd)
-    sigma = tf.nn.softplus(s) + cfg['sigma_min']
-    if z is None:
-        L = tf.eye(3, batch_shape=[tf.shape(mu)[0]])
-    else:
-        L = corr_cholesky(z, cfg['rho_max'])
-    return mu, sigma, L
+def model_inputs(x):
+    """Inputs: prepare_inputs dict. Outputs: the subset the model consumes."""
+    return {k: x[k] for k in ("tokens", "mask", "sst")}
 
 
-# ==========================================================================
-# Likelihood (§6.3)
-# ==========================================================================
 
-def _log_ndtr_tf(x):
-    """log Φ(x), stable for very negative x (asymptotic series below −5)."""
-    x = tf.cast(x, tf.float64)
-    xs = tf.where(x > -5.0, x, -5.0 * tf.ones_like(x))
-    a = tf.math.log(0.5 * tf.math.erfc(-xs / np.sqrt(2.0)))
-    xl = tf.where(x <= -5.0, x, -5.0 * tf.ones_like(x))
-    x2 = xl * xl
-    b = -0.5 * x2 - tf.math.log(-xl) - 0.5 * _LOG2PI + tf.math.log(1 - 1 / x2 + 3 / x2 ** 2 - 15 / x2 ** 3)
-    return tf.where(x > -5.0, a, b)
+# --- Step 4: labels and loss (S2.2, S2.4) -------------------------------------
+
+LOG10_E = 1.0 / np.log(10.0)   # 0.434: d log10(n) per unit relative change
 
 
-def joint_nll_tf(lab, mu, sigma, L):
-    """Per-sample negative log-likelihood of the label vector (§6.3).
-
-    Observed taxa: multivariate Gaussian N(μ, Σ_eff) marginalised to the
-    observed set; censored taxon (at most one): + −log P(y_c < t_c | y_O).
-    Missing taxa are dropped. Computed in float64.
-
-    Inputs: lab (standardise_labels dict of (B,3) tensors), mu, sigma (B,3),
-    L (B,3,3).
-    Outputs: (B,) NLL in standardised units.
-    """
-    f = lambda a: tf.cast(a, tf.float64)
-    y, obs, cens, cvar = f(lab['y']), f(lab['obs']), f(lab['cens']), f(lab['cvar'])
-    mu, sigma, L = f(mu), f(sigma), f(L)
-    Lf = sigma[:, :, None] * L
-    S = tf.matmul(Lf, Lf, transpose_b=True) + tf.linalg.diag(cvar)
-    M = obs[:, :, None] * obs[:, None, :]
-    Sm = S * M + tf.linalg.diag(1.0 - obs)
-    r = (y - mu) * obs
-    C = tf.linalg.cholesky(Sm)
-    alpha = tf.linalg.cholesky_solve(C, r[:, :, None])[:, :, 0]
-    nll = 0.5 * (tf.reduce_sum(r * alpha, 1)
-                 + 2 * tf.reduce_sum(tf.math.log(tf.linalg.diag_part(C)), 1)
-                 + tf.reduce_sum(obs, 1) * _LOG2PI)
-    v = tf.linalg.matvec(S, cens) * obs
-    a = tf.linalg.cholesky_solve(C, v[:, :, None])[:, :, 0]
-    m_c = tf.reduce_sum(mu * cens, 1) + tf.reduce_sum(a * r, 1)
-    s2 = tf.reduce_sum(cens * tf.linalg.matvec(S, cens), 1) - tf.reduce_sum(v * a, 1)
-    has = tf.reduce_sum(cens, 1) > 0
-    zc = (tf.reduce_sum(y * cens, 1) - m_c) / tf.sqrt(tf.maximum(s2, 1e-12))
-    nll_c = tf.where(has, -_log_ndtr_tf(tf.where(has, zc, tf.zeros_like(zc))), tf.zeros_like(zc))
-    return nll + nll_c
+def prepare_labels(ds, standardisation, cfg=DEFAULT_MODEL):
+    """Standardised labels and masks for the loss.
+    Censored entries contribute P(y < log10 DL | observed taxa); missing
+    entries are marginalised out (S2.4). Samples with two or more censored
+    taxa, or with no observed or censored taxon, are excluded (valid = 0)
+    and counted.
+    Inputs: ds (A4.1); standardisation (y_mean, y_std); cfg.
+    Outputs: dict of float32 arrays y, obs, cen, thr, count_var (n, 3) and
+    valid (n,), all in standardised label units (count_var in their
+    square), plus ints n_multi_censored, n_no_label."""
+    check_contract(ds)
+    mean = np.asarray(standardisation["y_mean"], float)
+    std = np.asarray(standardisation["y_std"], float)
+    ab, cen = ds["abundance"].values, ds["censored"].values.copy()
+    obs = np.isfinite(ab) & ~cen                       # A4.1: > 0 where observed
+    dl, n_ev = ds["dl"].values, ds["n_events"].values
+    if np.any(cen & ~(dl > 0)):
+        raise ValueError("censored entries without a positive detection limit")
+    y = np.where(obs, (np.log10(np.where(obs, ab, 1.0)) - mean) / std, 0.0)
+    thr = np.where(cen, (np.log10(np.where(cen, dl, 1.0)) - mean) / std, 0.0)
+    has_n = obs & np.isfinite(n_ev) & (n_ev > 0) & bool(cfg["counting_noise"])
+    count_var = np.where(has_n, (LOG10_E / np.sqrt(np.where(has_n, n_ev, 1.0)) / std) ** 2, 0.0)
+    multi = cen.sum(axis=1) >= 2
+    no_label = (obs.sum(axis=1) == 0) & (cen.sum(axis=1) == 0)
+    valid = ~multi & ~no_label
+    obs, cen = obs & valid[:, None], cen & valid[:, None]   # excluded samples: NLL = 0
+    f = lambda a: np.asarray(a, np.float32)  # noqa: E731
+    return {"y": f(y), "obs": f(obs), "cen": f(cen), "thr": f(thr), "count_var": f(count_var),
+            "valid": f(valid), "n_multi_censored": int(multi.sum()),
+            "n_no_label": int(no_label.sum())}
 
 
-def joint_nll_np(y, observed, censored, mu, cov, cvar=None):
-    """NumPy twin of :func:`joint_nll_tf` with a full covariance (any units).
+def log_ndtr(x):
+    """log Phi(x), stable for very negative x: direct erfc form above -10,
+    asymptotic series log phi(x) - log(-x) + log(1 - x^-2 + 3x^-4 - 15x^-6)
+    below (relative error < 1e-6 there). Inputs: tensor. Outputs: tensor."""
+    x = ops.convert_to_tensor(x)
+    hi = ops.maximum(x, -10.0)
+    direct = ops.log(0.5 * ops.erfc(-hi / np.sqrt(2.0)))
+    lo = ops.minimum(x, -10.0)
+    r = 1.0 / ops.square(lo)
+    asym = (-0.5 * ops.square(lo) - ops.log(-lo) - 0.5 * np.log(2 * np.pi)
+            + ops.log(1.0 - r + 3.0 * r * r - 15.0 * r * r * r))
+    return ops.where(x > -10.0, direct, asym)
 
-    Inputs: y (n,3) (threshold where censored), observed, censored (n,3
-    bool), mu (n,3), cov (n,3,3), cvar (n,3) extra diagonal variance.
-    Outputs: (n,) NLL; NaN for rows with no observed or censored taxon.
-    """
-    n = y.shape[0]
-    out = np.full(n, np.nan)
-    for i in range(n):
-        S = cov[i] + (np.diag(cvar[i]) if cvar is not None else 0)
-        O = np.flatnonzero(observed[i])
-        Cn = np.flatnonzero(censored[i])
-        if O.size + Cn.size == 0:
-            continue
-        val = 0.0
-        if O.size:
-            So = S[np.ix_(O, O)]
-            r = y[i, O] - mu[i, O]
-            sign, ld = np.linalg.slogdet(So)
-            val += 0.5 * (r @ np.linalg.solve(So, r) + ld + O.size * _LOG2PI)
-        if Cn.size == 1:
-            c = Cn[0]
-            if O.size:
-                a = np.linalg.solve(S[np.ix_(O, O)], S[O, c])
-                m = mu[i, c] + a @ (y[i, O] - mu[i, O])
-                s2 = S[c, c] - S[c, O] @ a
-            else:
-                m, s2 = mu[i, c], S[c, c]
-            val -= log_ndtr((y[i, c] - m) / np.sqrt(s2))
-        elif Cn.size > 1:
-            continue
-        out[i] = val
+
+def scaled_correlation(sigma, corr_chol, count_var):
+    """Sigma_eff in sigma-scaled coordinates: R + diag(count_var / sigma^2), so
+    Sigma_eff = D R_eff D (S2.2). Working with R_eff keeps the matrix well
+    conditioned whatever the sigma_k. Inputs: (B, 3), (B, 3, 3), (B, 3).
+    Outputs: (B, 3, 3)."""
+    R = ops.matmul(corr_chol, ops.transpose(corr_chol, (0, 2, 1)))
+    return R + ops.expand_dims(count_var / ops.square(sigma), -1) * ops.eye(3)
+
+
+def gaussian_nll(out, lab):
+    """Per-sample joint NLL (S2.4), standardised log space:
+    -log N(y_O; mu_O, Sigma_OO) - log P(y_C < t_C | y_O), with Sigma_eff
+    including counting noise, missing taxa marginalised, at most one
+    censored taxon. Unobserved dimensions are replaced by independent unit
+    variables with zero residual, which leaves the observed block's
+    likelihood unchanged; their constant is not added.
+    Inputs: out (model dict); lab (prepare_labels dict, tensors or arrays).
+    Outputs: (B,) NLL, 0 for excluded samples."""
+    mu, sigma = out["mu"], out["sigma"]
+    obs, cen = (ops.convert_to_tensor(lab[k]) for k in ("obs", "cen"))
+    w = obs * (ops.convert_to_tensor(lab["y"]) - mu) / sigma
+    Rt = scaled_correlation(sigma, out["corr_chol"], ops.convert_to_tensor(lab["count_var"]))
+    A = (Rt * ops.expand_dims(obs, 2) * ops.expand_dims(obs, 1)
+         + ops.eye(3) * ops.expand_dims(1.0 - obs, 1))
+    LA = ops.cholesky(A)
+    u = ops.solve_triangular(LA, ops.expand_dims(w, -1), lower=True)[..., 0]
+    logdet = 2.0 * ops.sum(ops.log(ops.diagonal(LA, axis1=1, axis2=2)), axis=1)
+    nll_obs = (0.5 * (ops.sum(ops.square(u), axis=1) + logdet
+                      + ops.sum(obs, axis=1) * np.log(2 * np.pi))
+               + ops.sum(obs * ops.log(sigma), axis=1))
+    return nll_obs + _censored_term(mu, sigma, Rt, LA, u, obs, cen,
+                                    ops.convert_to_tensor(lab["thr"]))
+
+
+def _censored_term(mu, sigma, Rt, LA, u, obs, cen, thr):
+    """-log P(y_c < t_c | y_O) for the (at most one) censored taxon c, in
+    sigma-scaled coordinates: conditional mean r_cO^T R_OO^-1 w_O, variance
+    R_cc - r_cO^T R_OO^-1 r_Oc. Inputs: tensors from gaussian_nll.
+    Outputs: (B,), 0 where nothing is censored."""
+    has_c = ops.sum(cen, axis=1)
+    r_c = ops.einsum("bi,bij->bj", cen, Rt) * obs                 # cross terms to O
+    q = ops.solve_triangular(LA, ops.expand_dims(r_c, -1), lower=True)[..., 0]
+    m = ops.sum(q * u, axis=1)
+    r_cc = ops.sum(cen * ops.diagonal(Rt, axis1=1, axis2=2), axis=1)
+    s2 = ops.where(has_c > 0, r_cc - ops.sum(ops.square(q), axis=1), 1.0)
+    t = ops.sum(cen * (thr - mu) / sigma, axis=1)
+    return -has_c * log_ndtr((t - m) / ops.sqrt(ops.maximum(s2, 1e-12)))
+
+
+def elbo_loss(out, lab, kl, n_labels, beta=1.0):
+    """Negative ELBO (S2.4): mean NLL over the batch's valid samples plus
+    (beta / N) KL, with N the number of independent labels in the training
+    fold, never the number of (augmented) spectra.
+    Inputs: out; lab; kl (scalar, model_kl); n_labels (int N); beta.
+    Outputs: dict of scalar tensors 'loss', 'nll', 'kl_term'."""
+    valid = ops.convert_to_tensor(lab["valid"])
+    nll = ops.sum(gaussian_nll(out, lab) * valid) / ops.maximum(ops.sum(valid), 1.0)
+    kl_term = beta * kl / float(n_labels)
+    return {"loss": nll + kl_term, "nll": nll, "kl_term": kl_term}
+
+
+def kl_weight(epoch, n_epochs, cfg=DEFAULT_MODEL):
+    """beta for this epoch: linear warm-up over the first kl_warmup_frac of
+    epochs (S2.4, optional), then cfg['beta']. Inputs: epoch (0-based),
+    n_epochs, cfg. Outputs: float."""
+    n_warm = cfg["kl_warmup_frac"] * n_epochs
+    if n_warm <= 0:
+        return float(cfg["beta"])
+    return float(cfg["beta"]) * min(1.0, (epoch + 1) / n_warm)
+
+
+
+# --- Step 5: prediction, save and load (S2.5) --------------------------------
+
+def _head_forward(model, h, sst):
+    """Run the Bayesian head on pooled vectors (one weight draw per row).
+    Inputs: model; h (B, d); sst (B, 1). Outputs: model output dict."""
+    x = model.get_layer("h_sst")([h, sst])
+    n_hidden = len(model.cf_config["head_units"])
+    for i in range(n_hidden):
+        x = model.get_layer(f"head_{i}")(x)
+    raw = model.get_layer("head_out")(x)
+    if model.cf_config["corr_mode"] == "shared":
+        return model.get_layer("gauss")(raw, model.get_layer("corr_z")(raw))
+    return model.get_layer("gauss")(raw)
+
+
+def _draws(model, x, T):
+    """T posterior draws of (mu, Sigma) for a chunk, standardised units.
+    The deterministic encoder runs once and the head T times on tiled h,
+    unless MC dropout is on (then the whole model runs T times).
+    Inputs: model; x (model_inputs dict, B samples); T.
+    Outputs: mu (T, B, 3), cov (T, B, 3, 3) numpy float64."""
+    B = x["sst"].shape[0]
+    if model.cf_config["mc_dropout"]:
+        outs = [model(x, training=False) for _ in range(T)]
+        mu = np.stack([np.asarray(o["mu"]) for o in outs])
+        cov = np.stack([np.asarray(covariance(o["sigma"], o["corr_chol"])) for o in outs])
+        return mu.astype(float), cov.astype(float)
+    encoder = keras.Model(model.input, model.get_layer("pool").output)
+    h = encoder(x, training=False)
+    o = _head_forward(model, ops.tile(h, (T, 1)), ops.tile(ops.convert_to_tensor(x["sst"]), (T, 1)))
+    mu = np.asarray(o["mu"], float).reshape(T, B, 3)
+    cov = np.asarray(covariance(o["sigma"], o["corr_chol"]), float).reshape(T, B, 3, 3)
+    return mu, cov
+
+
+def predictive_moments(mu_t, cov_t):
+    """Law of total covariance over weight draws (S2.5).
+    Inputs: mu_t (T, B, 3); cov_t (T, B, 3, 3). Outputs: mean (B, 3),
+    aleatoric = mean_t Sigma_t, epistemic = cov_t(mu_t) (1/T normalisation),
+    total = their sum; all (B, 3, 3) except mean."""
+    mean = mu_t.mean(axis=0)
+    d = mu_t - mean
+    epi = np.einsum("tbi,tbj->bij", d, d) / mu_t.shape[0]
+    ale = cov_t.mean(axis=0)
+    return mean, ale, epi, ale + epi
+
+
+def _prediction_dataset(ds, mean, ale, epi, tot, T):
+    """Assemble the A4.2 prediction Dataset (log10 cells mL-1)."""
+    sd = np.sqrt(np.diagonal(tot, axis1=1, axis2=2))
+    corr = tot / (sd[:, :, None] * sd[:, None, :])
+    st, stt = ("sample", "taxon"), ("sample", "taxon", "taxon2")
+    u = {"units": "log10(cells mL-1)"}
+    out = xr.Dataset(
+        {"mean": (st, mean, u), "sigma": (st, sd, u),
+         "cov_aleatoric": (stt, ale, {"units": "log10(cells mL-1)^2"}),
+         "cov_epistemic": (stt, epi, {"units": "log10(cells mL-1)^2"}),
+         "cov_total": (stt, tot, {"units": "log10(cells mL-1)^2"}),
+         "corr": (stt, corr, {"units": "1"})},
+        coords={"taxon": list(TAXA), "taxon2": list(TAXA),
+                "station": ("sample", ds["station"].values)})
+    out.attrs["n_weight_samples"] = int(T)
     return out
 
 
-# ==========================================================================
-# Prediction (§6.4)
-# ==========================================================================
-
-def predict_cf(model, spec, n_samples=None, seed=12345, return_draws=False, batch_size=256):
-    """Predictive distribution over log10 abundances from T weight samples.
-
-    Reports predictive mean mean(μ_t), aleatoric covariance mean(Σ_t),
-    epistemic covariance cov(μ_t) and their sum; per-taxon σ from the total
-    covariance, and its correlation matrix.
-
-    Inputs: model (dict or list of dicts = seed ensemble), spec (spectra
-    set), n_samples (T, default cfg), seed, return_draws, batch_size.
-    Outputs: xarray.Dataset dims (sample, taxon, taxon_b[, draw]) with
-    ``mu``, ``sigma``, ``sigma_aleatoric``, ``sigma_epistemic``,
-    ``cov_total``, ``cov_aleatoric``, ``cov_epistemic``, ``corr_total``,
-    ``corr_aleatoric``, ``pool_attention`` is not included (see
-    :func:`attention_weights`); with return_draws, ``draw_mu`` (draw, sample,
-    taxon) and ``draw_cov`` (draw, sample, taxon, taxon_b).
-    """
-    models = model if isinstance(model, (list, tuple)) else [model]
-    mus, covs = [], []
-    for k, m in enumerate(models):
-        mu, cov = _draws(m, spec, n_samples or m['cfg']['n_samples'], seed + 100003 * k, batch_size)
-        mus.append(mu)
-        covs.append(cov)
-    mu_t, cov_t = np.concatenate(mus), np.concatenate(covs)
-    return summarise_draws(mu_t, cov_t, return_draws)
+def predict(model, ds, standardisation, T=200, chunk=256):
+    """Posterior predictive for an A4.1 dataset (S2.5, A4.2).
+    T weight draws per sample (MC dropout too if config mc_dropout); dropout
+    otherwise off. Moments are returned in log10(cells mL-1): mean, aleatoric,
+    epistemic and total covariance, per-taxon sigma = sqrt(total diagonal)
+    (the MOANA-comparable product) and the correlation of the total.
+    Counting noise is not included: Sigma is retrieval uncertainty (S2.2).
+    Inputs: model (build_model/load_model); ds (A4.1); standardisation dict;
+    T; chunk (samples per pass). Outputs: xarray.Dataset."""
+    set_weight_sampling(model, True)
+    x = model_inputs(prepare_inputs(ds, standardisation, model.cf_config))
+    m = np.asarray(standardisation["y_mean"], float)
+    s = np.asarray(standardisation["y_std"], float)
+    parts = []
+    for a in range(0, x["sst"].shape[0], chunk):
+        xc = {k: v[a:a + chunk] for k, v in x.items()}
+        mu_t, cov_t = _draws(model, xc, T)
+        parts.append(predictive_moments(m + s * mu_t, cov_t * np.outer(s, s)))
+    mean, ale, epi, tot = (np.concatenate(p) for p in zip(*parts))
+    return _prediction_dataset(ds, mean, ale, epi, tot, T)
 
 
-def head_fn(model, mode):
-    """Compiled head pass for one weight draw (cached on the model dict).
-    Inputs: model, mode ('sample' or 'mean'). Outputs: callable(h, sst, seed)."""
-    key = '_head_fn_' + mode
-    if key not in model:
-        @tf.function(reduce_retracing=True)
-        def f(h, sst, seed):
-            return head_forward(model, h, sst, mode=mode, seed=seed)
-        model[key] = f
-    return model[key]
+def save_model(model, run_dir):
+    """Write model.weights.h5 and model_config.json (the config it was built
+    with) to run_dir. Inputs: model; run_dir. Outputs: None."""
+    os.makedirs(run_dir, exist_ok=True)
+    model.save_weights(os.path.join(run_dir, "model.weights.h5"))
+    with open(os.path.join(run_dir, "model_config.json"), "w") as fh:
+        json.dump(model.cf_config, fh, indent=1)
 
 
-def _draws(model, spec, T, seed, batch_size=256):
-    """(mu_t (T,n,3), cov_t (T,n,3,3)) in log10 units."""
-    cfg, st = model['cfg'], model['stats']
-    n = len(spec['rrs'])
-    ym, ys = np.asarray(st['y_mean']), np.asarray(st['y_sd'])
-    mu_t = np.zeros((T, n, 3))
-    cov_t = np.zeros((T, n, 3, 3))
-    for a in range(0, n, batch_size):
-        rows = list(range(a, min(n, a + batch_size)))
-        b = make_batch(spec, st, cfg, rows)
-        h, _ = encode(model, b, training=False)
-        mode = 'sample' if cfg['bayesian_head'] else 'mean'
-        fn = head_fn(model, mode)
-        sst = tf.constant(b['sst'])
-        for t in range(T):
-            if cfg['mc_dropout']:
-                h, _ = encode(model, b, training=True)
-            mu, sig, L = fn(h, sst, tf.constant([seed, t], tf.int32))
-            mu, sig, L = mu.numpy(), sig.numpy(), L.numpy()
-            Ls = (sig * ys)[:, :, None] * L
-            mu_t[t, rows] = ym + ys * mu
-            cov_t[t, rows] = Ls @ np.transpose(Ls, (0, 2, 1))
-    return mu_t, cov_t
-
-
-def summarise_draws(mu_t, cov_t, return_draws=False):
-    """Moment summary of weight draws (§6.4). Inputs: mu_t (T,n,3),
-    cov_t (T,n,3,3). Outputs: xarray.Dataset (see :func:`predict_cf`)."""
-    T = mu_t.shape[0]
-    mu = mu_t.mean(0)
-    alea = cov_t.mean(0)
-    d = mu_t - mu[None]
-    epi = np.einsum('tni,tnj->nij', d, d) / max(T - 1, 1)
-    tot = alea + epi
-
-    def corr(c):
-        s = np.sqrt(np.einsum('nii->ni', c))
-        return c / (s[:, :, None] * s[:, None, :])
-    ds = xr.Dataset({
-        'mu': (('sample', 'taxon'), mu),
-        'sigma': (('sample', 'taxon'), np.sqrt(np.einsum('nii->ni', tot))),
-        'sigma_aleatoric': (('sample', 'taxon'), np.sqrt(np.einsum('nii->ni', alea))),
-        'sigma_epistemic': (('sample', 'taxon'), np.sqrt(np.einsum('nii->ni', epi))),
-        'cov_total': (('sample', 'taxon', 'taxon_b'), tot),
-        'cov_aleatoric': (('sample', 'taxon', 'taxon_b'), alea),
-        'cov_epistemic': (('sample', 'taxon', 'taxon_b'), epi),
-        'corr_total': (('sample', 'taxon', 'taxon_b'), corr(tot)),
-        'corr_aleatoric': (('sample', 'taxon', 'taxon_b'), corr(alea)),
-    }, coords={'taxon': list(TAXA), 'taxon_b': list(TAXA)})
-    if return_draws:
-        ds['draw_mu'] = (('draw', 'sample', 'taxon'), mu_t)
-        ds['draw_cov'] = (('draw', 'sample', 'taxon', 'taxon_b'), cov_t)
-    ds.attrs['n_draws'] = T
-    return ds
-
-
-def attention_weights(model, spec):
-    """Pooling attention weights per token (diagnostic only, §8.7: not
-    attribution). Inputs: model, spec. Outputs: list of (wave, weights)."""
-    b = make_batch(spec, model['stats'], model['cfg'])
-    _, a = encode(model, b)
-    a = a.numpy()
-    return [(w, a[i, :len(w)]) for i, w in enumerate(b['wave'])]
-
-
-# ==========================================================================
-# Persistence
-# ==========================================================================
-
-def save_model(model, directory):
-    """Write cfg + stats (JSON) and weights (npz). Inputs: model, directory."""
-    os.makedirs(directory, exist_ok=True)
-    with open(os.path.join(directory, 'model.json'), 'w') as fh:
-        json.dump({'cfg': model['cfg'], 'stats': model['stats'],
-                   'history': model.get('history', {}), 'meta': model.get('meta', {})},
-                  fh, indent=1, default=float)
-    w = {f'v{i:04d}': v.numpy() for i, v in enumerate(trainable_variables(model))}
-    np.savez(os.path.join(directory, 'weights.npz'), **w)
-    return directory
-
-
-def load_model(directory):
-    """Inverse of :func:`save_model`. Inputs: directory. Outputs: model dict."""
-    with open(os.path.join(directory, 'model.json')) as fh:
-        d = json.load(fh)
-    cfg = d['cfg']
-    for k in ('wave_range_nm', 'fourier_period_nm', 'head_units'):
-        cfg[k] = tuple(cfg[k])
-    model = build_model(cfg, d['stats'])
-    w = np.load(os.path.join(directory, 'weights.npz'))
-    vs = trainable_variables(model)
-    if len(vs) != len(w.files):
-        raise ValueError("weight count mismatch")
-    for i, v in enumerate(vs):
-        v.assign(w[f'v{i:04d}'])
-    model['history'], model['meta'] = d.get('history', {}), d.get('meta', {})
+def load_model(run_dir):
+    """Rebuild a model from run_dir/model_config.json and load its weights.
+    Inputs: run_dir. Outputs: keras.Model (weight sampling as saved)."""
+    with open(os.path.join(run_dir, "model_config.json")) as fh:
+        cfg = json.load(fh)
+    model = build_model(cfg)
+    model.load_weights(os.path.join(run_dir, "model.weights.h5"))
     return model
+
+
+def shared_correlation(model):
+    """Learned correlation matrix of a corr_mode='shared' model at the
+    posterior mean of z. Inputs: model. Outputs: (3, 3) numpy array."""
+    if model.cf_config["corr_mode"] != "shared":
+        raise ValueError("shared_correlation needs corr_mode='shared'")
+    z = ops.expand_dims(model.get_layer("corr_z").mu, 0)
+    L = np.asarray(corr_cholesky_from_z(z, model.cf_config["rho_max"]), float)[0]
+    return L @ L.T
