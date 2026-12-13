@@ -35,3 +35,9 @@ python-pptx
 # Ocean-colour utilities shared with IOPtics. Needed by epft_up/sdp/noise.py
 # (PACE OCI per-band sigma, ocpy.satellites.pace) and its tests:
 git+https://github.com/ocean-colour/ocpy
+
+# retrieve-or-bust (package `robust`): the O25 nadir RT model used by
+# epft_up/sim_spectra/rt.py (pulls in JAX). Rrs_o25_nadir is on the fit-pb24
+# branch and not yet on main: drop "@fit-pb24" once that branch is merged.
+# Tests that need it are guarded with pytest.importorskip("robust").
+git+https://github.com/ocean-colour/retrieve-or-bust@fit-pb24

@@ -739,3 +739,133 @@ What I learned:
   EPFT-UP tests that touch it must stay skip-guarded.
 
 No git commands that change repository state were run in either repository.
+
+### 2026-12-13 (Prototype #2: `gaussian.py`)
+
+Executed Prototype prompt #2 (Opus 5.5).
+
+What was done:
+
+- `epft_up/sim_spectra/gaussian.py`, functions only:
+  - `fwhm_to_sigma(fwhm)`;
+  - `gaussian_profile(wave, wave0, fwhm, area)`: the area-normalised Gaussian,
+    point-sampled, not renormalised to the grid; scalars give `(n_wave,)`,
+    `(n,)` parameters give `(n, n_wave)`;
+  - `scale_area_with_chl(area_ref, chl, chl_ref=1.0, exponent=1.0)`;
+  - `draw_wave0(rng, wave0, sigma, size)`;
+  - `draw_fwhm(rng, fwhm, sigma, size)`: normal, with entries below the floor
+    redrawn round by round (a normal truncated at the floor);
+  - `perturb_area(rng, area_scaled, low_pct, high_pct)`: uniform `u` on
+    `[−low, +high]` percent, `A = A_scaled (1 + u/100)`;
+  - private validators `_check_fwhm`, `_check_area`, `_check_sigma`.
+  - Module constants: `FWHM_FLOOR = 3.0` (defined once), `FWHM_TO_SIGMA`, and
+    `MAX_REDRAW_ROUNDS = 1000` as a guard on the redraw loop.
+- Refusals (`ValueError`): FWHM below the floor (nominal in `draw_fwhm`, and
+  any width given to `gaussian_profile`); negative or non-finite areas (profile,
+  scaling, perturbation); `low_pct` outside `[0, 100]`, `high_pct < 0`;
+  negative spreads; negative `chl`; `chl_ref ≤ 0`; a non-1-D grid.
+- `epft_up/tests/test_sim_spectra_gaussian.py`: 24 tests covering every item
+  the prompt lists, plus the row-wise equivalence of the vectorised profile,
+  edge truncation (a feature centred at 350 nm keeps ~0.54 of its area), and
+  the mean and spread of large draws.
+
+Results: the new tests pass (24); the full EPFT-UP suite is **134 passed**.
+
+Decisions made here that later prompts depend on:
+
+- **A draw that is off does not advance the generator.** With `sigma = 0`
+  (or both percentages 0) the nominal value is returned exactly, as a fresh
+  array, and the generator state is unchanged (tested). This means switching
+  one draw on or off shifts the random stream of every draw after it. To keep
+  each draw's stream independent of the others, `simulate.py` (prompt #4)
+  should give each pigment and each draw type its own child generator, for
+  example from `numpy.random.SeedSequence(seed).spawn(...)`, rather than
+  sharing one generator. Note this when writing #4.
+- `draw_fwhm`'s redraw consumes a variable number of normals, which is a
+  second reason for separate child generators.
+- `gaussian_profile` refuses widths below the floor as well as the nominal
+  check in `draw_fwhm`, so the 3 nm rule (Q9) holds for any caller.
+
+What I learned:
+
+- The point-sampled sum is far more accurate than the prompt's 0.1% target:
+  the aliasing error on a 1 nm grid is about `2 exp(−2π²σ²)`, which is
+  ~1e-13 at the 3 nm floor (σ = 1.27 nm), so the test asserts 1e-10.
+- What limits the sum in practice is **truncation at the grid edges**, not
+  sampling. My first version of the test used an 80 nm FWHM at 442.75 nm,
+  2.7σ from 350 nm, and lost 0.3% of the area, as designed (Q9). The test now
+  asserts its own precondition, centre at least 8σ from both edges. For the
+  prototype's 530 nm, 10 nm feature this is 42σ, so nothing is lost.
+
+No git commands that change repository state were run.
+
+### 2026-12-13 (Prototype #3: `rt.py` and the `robust` requirement)
+
+Executed Prototype prompt #3 (Opus 5.5).
+
+What was done:
+
+- `epft_up/sim_spectra/rt.py`:
+  - `Rrs_from_iops(a, bb_w, bb_p, theta_s=0.0)` takes numpy `(..., n_wave)`
+    arrays, builds `robust.rt.types.IOPs` and `Geometry.nadir(theta_s)`, calls
+    `robust.rt.o25.Rrs_o25_nadir`, and returns a float64 numpy array of the
+    input's shape. Neither the coefficients nor the formula are copied.
+  - It refuses (`ValueError`) arrays of differing shape (no silent
+    broadcasting) and a `theta_s` that is not a scalar in [0, 90]. It refuses
+    (`RuntimeError`) to run if JAX 64-bit mode has been switched off.
+  - Above `THETA_S_MAX` (70°), `robust`'s `DomainWarning` passes through
+    unchanged.
+  - Constants `MODEL_NAME`, `MODEL_PROVENANCE` and `THETA_S_MAX` come from
+    `robust.rt.o25`. `model_attributes()` returns them plus `rt_package`
+    (`robust 0.0.dev0`), `rt_package_commit` (the `retrieve-or-bust` checkout's
+    HEAD, read with `robust`'s own `o25._checkout_commit`, or `""`) and
+    `rt_scope`, ready to become netCDF attributes in prompt #4.
+  - `jax.config.update("jax_enable_x64", True)` runs at import, *before*
+    `robust` is imported. It is the one statement among the imports; the
+    imports after it carry `# noqa: E402`. The module docstring states that
+    the switch is global to the process.
+- `requirements.txt`: added
+  `git+https://github.com/ocean-colour/retrieve-or-bust@fit-pb24`, with a
+  comment to drop `@fit-pb24` once that branch is merged. `setup.py` is
+  unchanged, since it already routes sibling packages through
+  `requirements.txt`.
+- `epft_up/tests/test_sim_spectra_rt.py`: 13 tests behind
+  `pytest.importorskip("robust")`, on synthetic IOPs:
+  - float64 output with the input's shape, for `()`, `(3,)` and `(2, 4)`;
+  - equality with the closed form built from
+    `o25_pb24_nadir_coefficients(theta_s)` to 1e-13 at θs = 0, 30, 60°;
+  - +10% `a` at 530 nm lowers `Rrs` there and leaves every other band
+    bit-identical;
+  - a 1e-9 relative change in `a` is resolved, which float32 could not do;
+  - no warning at θs = 0, and the warning passes through at 75°;
+  - each refusal, including the x64 guard (the test switches the flag off and
+    restores it in a `finally`);
+  - the keys and format of `model_attributes()`.
+
+Results:
+
+- New tests: 13 passed. Full EPFT-UP suite: **147 passed**.
+- With `robust` hidden (`sys.modules['robust'] = None`), the RT test module
+  skips cleanly and the Gaussian tests still pass (24 passed, 1 skipped).
+
+What I learned:
+
+- `robust` creates no JAX arrays at import (no module-level `jnp` constants)
+  and never enables x64 itself; its own tests switch it on and off locally.
+  Setting it before the import is therefore belt and braces, but costs
+  nothing.
+- With a scalar `theta_s`, `Rrs_o25_nadir` broadcasts the four G's as shape
+  `(1,)` against `(..., n_wave)`, so one call handles any batch shape; no
+  `vmap` is needed.
+- Turning on x64 process-wide did not change any existing EPFT-UP test. The
+  `sdp` and `moana` code is numpy-only.
+- `retrieve-or-bust`'s local `fit-pb24` is at `06e05af`, with a clean
+  working tree, and is one commit **behind** `origin/fit-pb24` (`205a5e4`,
+  "M9 done"). In `robust/rt/o25.py` that commit changes only comments,
+  docstrings and the wording of the θs > 70° warning (it updates the quoted
+  accuracy: 1.165% median, 3.78% q90 held out on PB24). The coefficients and
+  the code are identical. So `rt_package_commit` records `06e05af` here, while
+  a fresh install from `requirements.txt` gets `205a5e4`; the numbers are the
+  same. A `git pull` in `retrieve-or-bust` (JXP's call) would align them.
+
+No git commands that change repository state were run.
