@@ -304,6 +304,12 @@ Conventions: as for Execution (code in `epft_up/sdp/`, tests in
    - Mark H2 done in the protocol; keep the Tom-dependent items open.
    Use Opus 5.5. Log your work.
 
+### PR
+
+1. I have issued a pull request to the EPFT-UP repository on GitHub.
+I see that CI tests are not passing.  Please explore these and see if you
+can fix them.  Use Opus 5.5. Log your work.
+
 ## Q&A
 
 ### New AMT data
@@ -1953,3 +1959,53 @@ block updated to the final numbers; open items ticked (§11/slides, rule 7).
 Still open: Tom's answers → possible re-run, L16/LA retraining, and giving
 Billy the harmonised table.
 
+
+### 2026-12-12 (PR #1: CI test failures on PR #4)
+
+PR #4 (`2nd-deriv` → `main`): the "Tests" jobs failed on py3.12 (5 failed)
+and py3.14 (6 failed). Docs and Read the Docs passed. Read the failed logs
+(`gh run view 49044767145 --log-failed`). There were three causes:
+
+1. **`ocpy` not installed on the runner** (4 tests: `test_draws_match_covariance`
+   [pace_white, pace_corr], `test_five_nm_grid_has_no_extra_smoothing`,
+   `test_noise_models`).
+   - `epft_up/sdp/noise.py::pace_sigma` imports `ocpy.satellites.pace`,
+     but the `git+https://github.com/ocean-colour/ocpy` line in
+     `requirements.txt` was commented out.
+   - ocpy is public. A test install from GitHub ships
+     `ocpy/data/satellites/PACE_error.csv`.
+   - **Fix:** uncomment that line, with a note on why it is needed. This
+     is a real dependency of the code, so installing it is better than
+     skipping the tests.
+2. **A data-dependent test that did not skip.**
+   `test_sdp_amt.py::test_lod_proxy_matches_deposit` caught
+   `FileNotFoundError/KeyError/OSError`, but without `$OS_COLOR`
+   `data.kramer2022_dir()` raises `RuntimeError`.
+   - **Fix:** add `RuntimeError` to the skip clause (CI design: data tests
+     skip on the runner).
+3. **A numerically fragile test (py3.14 only).**
+   `test_sdp_models.py::test_train_pcr_recovers_linear_truth` asserted the
+   ensemble median within atol 0.05 of a noise-free linear truth.
+   - On the runner, 31/120 points missed (max 0.137); locally the max is
+     0.027.
+   - Members choosing < 6 PCs drop the weakest true component, so the
+     error depends on inner-CV choices that shift with the BLAS/NumPy
+     build.
+   - **Fix:** assert RMS < 3% of SD(y) (locally 0.009 vs a limit of 0.137)
+     and R² > 0.999, i.e. the property "recovers the linear truth" rather
+     than a point tolerance.
+
+Verification (nothing committed or pushed; the user does git):
+- `ocean14` with data: 110 passed. Without `$OS_COLOR`: 97 passed, 13
+  skipped.
+- Clean venvs built like the CI job (`pip install -r requirements.txt`,
+  `pip install -e .`, no `$OS_COLOR`): py3.12.14 → 97 passed, 13 skipped;
+  py3.14.7 (NumPy 2.5.5) → 97 passed, 13 skipped.
+- The original PCR assertion also passes locally on py3.14, so that failure
+  is specific to the Linux runner. The fix is justified from the CI log and
+  can only be confirmed by the next CI run.
+
+Learned: the CI installs only `requirements.txt` plus the package, with no
+data tree. New tests that touch `$OS_COLOR` must skip on `RuntimeError`
+too (or use the existing `requires $OS_COLOR` skip pattern in
+`test_sdp_gsm.py`).

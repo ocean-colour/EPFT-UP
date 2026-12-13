@@ -32,5 +32,6 @@ earthaccess
 python-pptx
 
 # Sibling packages (not on PyPI) — uncomment as they are needed.
-# Ocean-colour utilities shared with IOPtics:
-# git+https://github.com/ocean-colour/ocpy
+# Ocean-colour utilities shared with IOPtics. Needed by epft_up/sdp/noise.py
+# (PACE OCI per-band sigma, ocpy.satellites.pace) and its tests:
+git+https://github.com/ocean-colour/ocpy

@@ -109,7 +109,7 @@ def test_lod_proxy_matches_deposit():
     from epft_up.sdp import data as sdpdata
     try:
         k = sdpdata.load_kramer2022()
-    except (FileNotFoundError, KeyError, OSError):
+    except (FileNotFoundError, KeyError, OSError, RuntimeError):  # no $OS_COLOR (e.g. CI)
         pytest.skip('Kramer deposit not available')
     assert V.lod_proxy(k.pigments13) == pytest.approx(amt.LOD_PROXY_DEPOSIT)
 
