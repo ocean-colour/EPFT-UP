@@ -21,10 +21,17 @@ h5py
 netcdf4
 cftime
 
+# Plotting: map projections (SDP track, scripts/sdp/ingest_kramer2022.py)
+cartopy
+
 # NASA Earthdata access (MOANA track: PACE OCI granules). Needs Earthdata
 # credentials in ~/.netrc; code paths that use it are skip-guarded.
 earthaccess
 
+# Slide decks (SDP track, scripts/sdp/make_slides.py)
+python-pptx
+
 # Sibling packages (not on PyPI) — uncomment as they are needed.
-# Ocean-colour utilities shared with IOPtics:
-# git+https://github.com/ocean-colour/ocpy
+# Ocean-colour utilities shared with IOPtics. Needed by epft_up/sdp/noise.py
+# (PACE OCI per-band sigma, ocpy.satellites.pace) and its tests:
+git+https://github.com/ocean-colour/ocpy
