@@ -261,9 +261,245 @@ and pigment `k` with nominal centre `λ0_k`, width `FWHM_k` and area `A_k`:
      or not finite, or if `ΔRrs` is positive at the feature centre.
    Use Opus 5.5. Log your work.
 
+6. **Fiddling**  This first example is fine, but the pigment feature is too weak.
+Describe to me in Q&A/Prototype how to modify the JSON file, recreate the output file and recreate the figures for the report.  I'll update the numbers in the
+report.
+Use Opus 5.5. Log your work.
+
+### Docs
+
+1. Create a markdown file describing how to create a set of simulated spectra with one or more Gaussian pigments.  Call it `docs/simulated_spectra.md`.
+Eventually, I may expose it with `readthedocs`, but for now it will be viewable
+on GitHub.  Detail the JSON file, the commands to run, and the output files.
+If you have any questions, ask me in Q&A/Documentation.
+Use Opus 5.5. Log your work.
+
+2. Read my answers to the questions that you posed in Q&A/Documentation.
+Then generate any new code, modify docs, etc. as needed.
+If you have any additional questions, ask me in Q&A/Documentation.
+Use Opus 5.5. Log your work.
+
 ### Execution
 
 ## Q&A
+
+### Documentation
+
+#### Docs #1: questions on `docs/simulated_spectra.md` (Claude, 2026-12-13)
+
+I wrote the doc without waiting for answers. Each item below says what the
+doc currently says, so nothing is blocked. Answer whichever you like.
+
+**D1. A general command-line driver?** Right now the only command is
+`run_prototype.py`, and the recipe path is fixed in it. For any other recipe,
+the doc (§5.1) gives a `python -c` call to `simulate.run_simulation`. I
+suggest a short script, `scripts/sim_spectra/run_recipe.py <recipe.json>
+[--clobber] [--outdir DIR]`, with the same stop checks as `run_prototype.py`.
+`run_prototype.py` would then be a thin wrapper around it, and the doc would
+show one command. Do you want that?
+
+> Answer: Yes, let us create this
+
+**D2. `requirements.txt` and ocpy's branch.** `requirements.txt` installs
+ocpy from its default branch. `load_iops` exists only on ocpy's `pb24`
+branch (13b22d6). A fresh install therefore cannot run a simulation. The doc
+says to use the `pb24` branch. Should I pin `@pb24` in `requirements.txt`,
+as is done for `retrieve-or-bust@fit-pb24`? Or will you merge `pb24` into
+ocpy's main soon?
+
+> Answer:  I will merge it in soon.  No need to pin it
+
+**D3. Figure and statistics scripts for other runs.** The four `prototype_*`
+scripts read only `sim_gaussian_prototype.nc`, a path fixed in
+`prototype_figures.py`, and assume one pigment near 530 nm (the 510–550 nm
+window). The doc says this. Should they take a file path, and a window or
+pigment argument, so they work for any run? Or should they stay specific to
+the prototype?
+
+> Answer:  Those sctipts should stay specific to the prototype.
+
+**D4. readthedocs later.** `docs/source/` is already a Sphinx tree (Markdown
+pages). When you want the page on readthedocs, I would move it to
+`docs/source/` and add it to the index. For now it stays at
+`docs/simulated_spectra.md`, as asked, with relative links that work on
+GitHub. Is that fine?
+
+> Answer:  Ah, ok.  Let's move it now to the source/ directory.
+
+**D5. Advice on `area`.** §4.4 gives the conversion from peak height to area
+(`area ≈ peak · FWHM / 0.939`). It also says that the prototype's 0.5 is a
+strong test feature, not a realistic pigment, quoting the report. Do you
+want a different recommended value, or a pointer to a literature range of
+pigment-specific absorption?
+
+> Answer:  I think this is fine.  The user will need to consider this further
+
+#### Docs #2: follow-up questions (Claude, 2026-12-13)
+
+**D6. API reference for `epft_up.sim_spectra`?** `docs/source/api/` has
+autodoc pages for `epft_up.moana` only. I could add pages for `gaussian`,
+`rt`, `simulate` and `plots`, linked from the new page. There is a catch.
+Importing `rt` (and through it `simulate`) needs `robust` and `jax`, so the
+readthedocs build would need those installed, or listed in
+`autodoc_mock_imports` in `conf.py`. Mocking `jax` would break the
+`jax.config.update` call at import time, so `rt` would need a small guard.
+Do you want the API pages now, later, or not at all?
+
+> Answer: Sure, let us add the API pages now.
+
+**D7. Links to `main`.** Following the convention of the other pages (e.g.
+`provenance.md`), the page links to repository files on GitHub at
+`blob/main/...`. Those links will not resolve until this branch is merged
+into `main`. That is fine if the page is published only after the merge.
+Otherwise I can point them at the branch. Which do you prefer?
+
+> Answer:  It is fine for them not to resolve until the branch is merged into main.
+
+### Prototype
+
+#### Prototype #6: strengthening the feature and regenerating everything (Claude, 2026-12-13)
+
+**In one line:** raise `"area"` in `scripts/sim_spectra/prototype_gaussian.json`,
+then run three commands from the repository root:
+
+```
+conda run -n ocean14 python scripts/sim_spectra/run_prototype.py --clobber
+conda run -n ocean14 python scripts/sim_spectra/prototype_figures.py
+conda run -n ocean14 python scripts/sim_spectra/prototype_stats.py
+```
+
+The details follow.
+
+##### 1. Edit the JSON
+
+The file is `scripts/sim_spectra/prototype_gaussian.json`. Several knobs make
+the feature stronger; they differ in what else they change.
+
+- **`"area"` (recommended).** This is the area per mg m⁻³ of Chl, in m⁻¹ nm,
+  currently 0.05. Changing only this number keeps everything else in the file
+  the same:
+  - the same 200 realisations and the same samples;
+  - the same realised `wave0` and `fwhm`;
+  - the same perturbation factor `area / area_scaled` for every sample.
+
+  This holds because each draw has its own child generator, and the area draw
+  is a multiplier applied to whatever `area_scaled` is. So the new file differs
+  from the old one only by the scale of `a_pig`, which makes the before/after
+  comparison clean. The same six example samples will be picked for the
+  figures.
+  - Peak height per mg m⁻³ is `0.0939 × area` for a 10 nm FWHM (`area` 0.05 →
+    0.0047 m⁻¹; 0.5 → 0.047 m⁻¹).
+  - Guide, an approximation and not a new calculation: while the feature is
+    weak, the relative Rrs signal is close to `a_pig/a`, which is linear in
+    `area`. So ×10 in `area` gives roughly ×10 in the peak `|ΔRrs|/Rrs` for
+    the weaker two-thirds of samples (for example the lowest-Chl tercile's
+    median 0.13% → ~1.3%). The strongest samples will saturate, since they
+    already reach 33%.
+  - Must be ≥ 0.
+- **`"chl_exponent"`** (now 1.0). A value below 1, e.g. 0.5, makes the area
+  depend more weakly on Chl. Because `chl_ref` is 1 mg m⁻³ and most PB24 C is
+  below 1 (median 0.14), this *raises* the area for the clear-water majority
+  and *lowers* it above 1 mg m⁻³. The realisations and draws stay the same,
+  but the shape of Figure 5 changes. Note this if you use it.
+- **`"scale_with_chl": false`**. The same `area` for every sample, regardless
+  of C. The strength then varies only through each realisation's own `a`
+  (and the ±perturbation).
+- **`"area_pert_low_pct"`** (now 80). Lowering it, e.g. to 50, removes the
+  weakest draws (the ratio would then run 0.5–1.3 instead of 0.2–1.3). It must
+  be in [0, 100]; `"area_pert_high_pct"` must be ≥ 0.
+- **`"chl_range"`** (now `null`). For example `[0.1, 10.0]` drops the
+  clearest waters, where the signal is weakest, and the extremes. Changing it
+  changes *which* realisations are drawn (realisations with C inside the
+  range only), so the examples and every table change, not just the scale.
+  It also reads `C` for all 5000 files first (~30 s).
+- Leave `"seed"`, `"n_realisations"`, `"n_per_realisation"` and
+  `"selection"` as they are if you want the same realisations, so the old and
+  new reports can be compared sample for sample.
+
+Every key is validated when the file is read. A typo in a key name, or a
+value out of range, stops the run with an error naming the key, before
+anything is computed.
+
+##### 2. Recreate the output file
+
+```
+conda run -n ocean14 python scripts/sim_spectra/run_prototype.py --clobber
+```
+
+- **`--clobber` is required.** Without it the run refuses, because
+  `$OS_COLOR/EPFT-UP/sim_spectra/sim_gaussian_prototype.nc` already exists.
+- **Keep `"outfile"` as `sim_gaussian_prototype.nc`.** The figure, stats and
+  outlier scripts read that name; it is hard-coded as `DATAFILE` near the top
+  of each. If you want to keep the old file, copy it aside first rather than
+  renaming `outfile`, or else edit `DATAFILE` in
+  `scripts/sim_spectra/prototype_figures.py`, `prototype_stats.py` and
+  `prototype_outliers.py`.
+- It takes ~5 s and prints the dataset summary.
+- It then re-checks the stop conditions:
+  - it prints `STOP: …` and exits with status 1 if any Rrs is negative or
+    not finite, or if ΔRrs > 0 at a realised centre;
+  - otherwise it exits with status 0.
+  - A larger area cannot make Rrs negative, because absorption only grows,
+    but the check runs regardless.
+- The file's `epft_up_commit` attribute records whether the code was
+  committed. If you commit `plots.py`, the scripts and the report first, it
+  will no longer say `-dirty`.
+
+##### 3. Recreate the figures and the numbers
+
+```
+conda run -n ocean14 python scripts/sim_spectra/prototype_figures.py
+conda run -n ocean14 python scripts/sim_spectra/prototype_stats.py
+conda run -n ocean14 python scripts/sim_spectra/prototype_outliers.py   # optional
+```
+
+- `prototype_figures.py` overwrites the five PNGs in
+  `reports/figures/sim_spectra/` (same names, so the report's image links
+  still work). It prints the chosen example samples, their C and their
+  realisation ids. With only `area` changed, these should be the same as
+  before: samples 205, 55, 30, 150, 45, 830.
+- `prototype_stats.py` prints the §4.2 tables already in markdown, the
+  above-threshold fractions, and the C summary. It also overwrites
+  `reports/figures/sim_spectra/prototype_stats.json`. You can paste its tables
+  into the report directly.
+- `prototype_outliers.py` reprints the high-C IOP budget behind §4.2 point 4.
+  It is only needed if you keep that point.
+
+##### 4. Where the report has numbers to update (`reports/prototype_simpig.md`)
+
+- **§3.1:** the JSON block, and the placeholder sentence ("`area` = 0.05 m⁻¹ nm
+  per mg m⁻³ (a peak of ≈0.0047 m⁻¹ per mg m⁻³)").
+- **§2.3:** the line `A_ref = 0.05 m⁻¹ nm`, and the table if you change the
+  perturbation.
+- **§3.2:**
+  - the file size (it should not change: the size depends on shape, not
+    values) and the write time;
+  - the `epft_up` commit;
+  - "Checks on this file", which gives the minimum Rrs, 5.4 × 10⁻⁶ sr⁻¹. This
+    is a property of the darkest base spectrum at 800 nm, so it should not
+    change either; recheck it with the run's printout or `prototype_stats.py`
+    if in doubt.
+- **§4.1:**
+  - the Figure 1 caption's ΔRrs range ("10⁻⁷ to 10⁻⁴ sr⁻¹"), which scales with
+    `area`;
+  - the Figure 2 caption ("visible by eye … from C ≈ 0.25"), which will move
+    to lower C; look at `fig_rrs_examples_zoom.png`;
+  - Figure 4 is unchanged if only `area` changed.
+- **§4.2:**
+  - all three tables and the fractions above thresholds, from
+    `prototype_stats.py`;
+  - point 1's example numbers ("0.0076 against 0.0080 … 0.33 against 0.43").
+    Expect the strong end to diverge more as saturation grows;
+  - point 2 (where it saturates, "10–40%");
+  - point 3 (the lowest-tercile numbers);
+  - point 4 (#775's peak relative ΔRrs, "≈ 0.5–2%").
+- **§5 item 1:** the placeholder values.
+
+##### 5. If you want me to do it instead
+
+Tell me the new values (e.g. `"area": 0.5`). I would change the JSON, run the
+three commands, check the stop conditions and update every number listed in
+§4.
 
 ### Design
 
@@ -973,3 +1209,302 @@ What I learned:
   so `rt_package_commit` matches what `requirements.txt` installs.
 
 No git commands that change repository state were run.
+
+### 2026-12-13 (Prototype #5: first example file, `plots.py`, the report)
+
+Executed Prototype prompt #5 (Opus 5.5).
+
+What was done:
+
+- `scripts/sim_spectra/prototype_gaussian.json`: the recipe. It has
+  `gauss530`, 530 nm, FWHM 10 nm, −80%/+30%, and Chl scaling with
+  `chl_ref` 1 and `chl_exponent` 1; 200 random realisations × 5; θs 0;
+  `chl_range` off; seed 20261213. The placeholders are as the prompt gave
+  them: `area` 0.05, `sigma_wave0` 2, `sigma_fwhm` 1.
+- `scripts/sim_spectra/run_prototype.py`: runs the driver, then checks the
+  prompt's stop conditions (non-finite or negative Rrs, and ΔRrs > 0 at a
+  realised centre) and exits non-zero if any is met. It was run: it wrote
+  `$OS_COLOR/EPFT-UP/sim_spectra/sim_gaussian_prototype.nc` (14.5 MB, 1000
+  samples, 200 distinct realisations) in 4.2 s. **No stop condition was met**:
+  minimum Rrs is 5.4e-6 sr⁻¹, and ΔRrs is negative at every centre and never
+  positive.
+- `epft_up/sim_spectra/plots.py`:
+  - the three requested figures: `plot_rrs_examples` (Rrs pair above, ΔRrs on
+    its own axes beneath, optional zoom), `plot_absorption_examples` (log
+    scale), and `plot_draw_histograms`;
+  - two additions: `feature_strength`, the per-sample peak relative and
+    absolute ΔRrs and peak a_pig/a in a window, and `plot_feature_strength`,
+    both strengths against C. I added them because the strength summary the
+    report needed was easiest to read as a function of C.
+- `epft_up/tests/test_sim_spectra_plots.py`: 11 tests on a synthetic
+  2-pigment dataset with the Agg backend, including a hand check of
+  `feature_strength`.
+- `scripts/sim_spectra/prototype_figures.py`: five PNGs in
+  `reports/figures/sim_spectra/`. The examples are chosen by rule: the sample
+  nearest each C quantile 0, 0.2, …, 1, one per realisation. They are samples
+  205, 55, 30, 150, 45 and 830, with C from 0.0031 to 661 mg m⁻³.
+- `scripts/sim_spectra/prototype_stats.py`: the strength tables, by C
+  tercile, written to `reports/figures/sim_spectra/prototype_stats.json`.
+- `scripts/sim_spectra/prototype_outliers.py`: the IOP budget at 530 nm of
+  the realisations with C > 20 mg m⁻³. I wrote it to explain the low-signal
+  group in Figure 5.
+- `reports/prototype_simpig.md`: procedure, recipe, file contents, five
+  figures, strength tables, and the open choices.
+
+Results:
+
+- Full EPFT-UP suite: **203 passed**.
+- Feature strength over the 1000 samples:
+  - peak |ΔRrs|/Rrs_base: median 0.76%, q95 13%, maximum 33%;
+  - peak |ΔRrs|: median 2.4e-5 sr⁻¹;
+  - in the lowest C tercile (C < 0.054 mg m⁻³), the median relative signal is
+    0.13%.
+  - The relative signal tracks a_pig/a (median 0.80%) closely while it is
+    small.
+
+What I learned:
+
+- PB24 is weighted toward clear water: the median C of the 200 drawn
+  realisations is 0.14 mg m⁻³, and the maximum is 661. With area ∝ C, the
+  prototype's signal is weak for most samples.
+- ΔRrs/Rrs ≈ −Δa/(a+bb) holds well for weak features, and the response is less
+  than proportional for strong ones (0.33 against 0.43 at the maximum).
+- **A high C does not guarantee a strong signal.** Realisation #775 has
+  C = 139 but N = 1710 g m⁻³ (aNAP = 29 m⁻¹, bb = 25 m⁻¹ at 530 nm), so its
+  feature is diluted to ~1%. PB24 contains extreme sediment waters as well as
+  extreme chlorophyll.
+- `epft_up` is not installed in `ocean14`. The scripts put the repository
+  root on `sys.path`, as `scripts/sdp/` already does; pytest works without
+  this because it runs from the root.
+- `node` is not installed, so the dataviz palette validator could not be run.
+  The figures use slots 1–2 of the skill's reference palette (blue `#257de0`,
+  orange `#f47230`), which its documentation records as passing all checks in
+  light mode.
+- The `epft_up_commit` attribute of this file reads `5effb32-dirty`, because
+  the sim_spectra code is uncommitted. Rerun `run_prototype.py --clobber`
+  after committing if a clean provenance stamp is wanted.
+
+Open for JXP (also §5 of the report):
+
+- the three placeholders;
+- `chl_range` and/or an `N` filter to drop extreme waters;
+- scaling on C versus a spectral quantity;
+- noise and OCI bands as the next stage.
+
+No git commands that change repository state were run.
+
+### 2026-12-13 (Prototype #6: instructions for strengthening the feature)
+
+Executed Prototype prompt #6 (Opus 5.5). Wrote "Prototype #6: strengthening the
+feature and regenerating everything" under Q&A → Prototype. It covers which
+JSON keys to change and how each affects the output, the three commands to
+regenerate the file, figures and statistics, and a section-by-section list of
+the numbers in `reports/prototype_simpig.md` that will change. No code was
+changed, nothing was run, and the output file and figures are as Prototype #5
+left them.
+
+What I checked while writing it (from the code, not by rerunning):
+
+- **Changing `area` alone is a pure rescaling of `a_pig`.**
+  - `area` enters only `area_scaled`.
+  - `perturb_area` draws `u` from its own child generator with a shape that
+    does not depend on the area values, so the factor `area / area_scaled` is
+    unchanged.
+  - `wave0` and `fwhm` have separate children.
+  - Selection uses the parent stream, which `area` does not touch.
+  - So the same realisations, samples and example panels come back, and the
+    before/after comparison is like for like.
+- **`chl_exponent` < 1 has an unintuitive effect** with `chl_ref = 1` and PB24's
+  median C of 0.14: it strengthens the feature in clear water and weakens it
+  above 1 mg m⁻³.
+- **`chl_range` changes which realisations are drawn**, not only the scale.
+- **The output file name is hard-coded.** `prototype_figures.py`,
+  `prototype_stats.py` and `prototype_outliers.py` read
+  `sim_gaussian_prototype.nc` as `DATAFILE`; they do not take it from the
+  recipe's `outfile`. The instructions therefore say to keep `outfile` and use
+  `--clobber`. A small future improvement would be for these scripts to take
+  the recipe path and derive the file from it.
+- **The ×10 rule of thumb in the instructions is stated as an approximation.**
+  It comes from the Prototype #5 finding that `|ΔRrs|/Rrs ≈ a_pig/a` for weak
+  features; it is not a new calculation.
+
+No git commands that change repository state were run.
+
+### 2026-12-13 (Prototype #6 follow-up: report revised for `area` = 0.5)
+
+JXP set `"area": 0.5` in `scripts/sim_spectra/prototype_gaussian.json` and
+re-ran the scripts (file regenerated 2026-12-14 01:34 UTC). I revised the
+numbers in `reports/prototype_simpig.md` (Opus 5.5).
+
+Checks on the new file, before editing:
+
+- The recipe differs from the first only in `area`.
+- The same six example samples (205, 55, 30, 150, 45, 830) and realisations
+  were selected, and the draw summaries are unchanged. This confirms the
+  Prototype #6 claim that changing `area` alone is a pure rescaling.
+- a_pig/a is exactly ×10.
+- All Rrs are finite and positive (minimum 5.4e-6, unchanged), and the
+  largest ΔRrs is 0.
+- Σ a_pig = area to 4e-16. No stop condition was met.
+
+Script changes:
+
+- `scripts/sim_spectra/prototype_stats.py` now also reports the fraction of
+  samples with a_pig/a above 0.1, 0.5 and 1, because the new run has
+  a_pig/a > 1.
+- New `scripts/sim_spectra/prototype_examples.py` prints the peak absolute and
+  relative ΔRrs and a_pig/a of the six example samples, for the figure
+  captions. It reuses `DATAFILE` and `example_samples` from
+  `prototype_figures.py`.
+
+What changed in the report:
+
+- Header: a revision note.
+- §2.3 and §3.1: `A_ref` and the JSON. `area` is now recorded as JXP's
+  choice; the two spreads remain my placeholders. A note explains that the two
+  runs differ only by a ×10 in `a_pig`.
+- §3.2: regeneration time and the checks.
+- §4.1: the Figure 1–3 captions:
+  - peak |ΔRrs| in the examples runs from 5.6e-6 to 4.3e-3 sr⁻¹;
+  - the dip is visible by eye from C ≈ 0.07;
+  - in the C = 661 sample the feature exceeds `a` at 530 nm.
+- §4.2: all three tables and the threshold fractions; points 1–4 rewritten.
+
+The findings that changed:
+
+- **The linear proxy has broken down for most samples.** The relative signal
+  rose ×9.4 at the median but only ×4.8 at q95 and ×2.5 at the maximum
+  (0.84), so a_pig/a only describes weak features.
+- **The saturation point moved** from C ≈ 10 to C ≈ 1 mg m⁻³, levelling at
+  ~50–85%.
+- **Lowest-Chl tercile:** the median relative signal is now 1.3% (maximum
+  5.6%), and 86% of all samples exceed 1%.
+- **#775** (the sediment case) is still the low outlier: median 8%, against
+  28–79% for the other high-C realisations.
+- **The area is probably too strong (§5 item 1).** 0.5 m⁻¹ nm per mg m⁻³ gives
+  a peak of 0.047 m⁻¹ per mg m⁻³. That is 1–5× the usual range of aph*(440),
+  and the feature exceeds the total absorption in 7% of samples. Good for a
+  "can it be seen at all" test, but not yet a realistic pigment.
+
+No git commands that change repository state were run.
+
+### 2026-12-13 (Docs #1: `docs/simulated_spectra.md`)
+
+Written with Opus 5.5.
+
+**Wrote `docs/simulated_spectra.md`**, a user guide viewable on GitHub with
+relative links. Sections:
+
+1. what a run does (IOP sums, the Gaussian, `Rrs_base` and `Rrs`, O25);
+2. requirements (`ocean14`, ocpy `pb24` branch, `robust@fit-pb24`, PB24 in
+   `$OS_COLOR/SD/v5/`, `OS_COLOR`);
+3. quick start (`run_prototype.py [--clobber]`);
+4. the recipe: every `run` and `pigments` key with required/default/units, the
+   validation rules, how the three parameters are drawn, a peak-height to area
+   conversion (`area ≈ peak · FWHM / 0.939`), and a two-pigment example with
+   `chl_range`;
+5. running: `run_simulation` from Python for any recipe, `simulate_core`
+   without I/O, and the prototype script;
+6. the output file: dims, the ten variables, the global provenance
+   attributes, and a reading snippet;
+7. the `plots.py` functions and the four prototype scripts;
+8. reproducibility (one seed, spawned children);
+9. limitations;
+10. a code map.
+
+**Checks.** Every key, default, range and attribute was taken from
+`simulate.py`, `gaussian.py`, `rt.py` and `plots.py`, not from memory. A
+two-pigment recipe (3 realisations × 2, sequential; one pigment with defaults
+only) was run through `run_simulation(..., outdir=<scratchpad>)` with the
+documented `python -c` call. It wrote the file, and the dims, variables,
+`pigment` coordinate, the 19 attributes and the default-filled
+`recipe_resolved` matched the doc. The test recipe and file are in the
+session scratchpad, not the repository. No code changed, so the test suite
+was not rerun.
+
+**Learned.**
+- `requirements.txt` installs ocpy from its default branch, but `load_iops`
+  exists only on ocpy's `pb24` branch (13b22d6, checked out locally). A fresh
+  install cannot run a simulation. Raised as D2.
+- There is no general command-line driver; only the prototype's script, with
+  a fixed path (D1).
+- `docs/source/` is already a Sphinx tree of Markdown pages, so moving the
+  page there later is straightforward (D4).
+- `Generator.spawn` is keyed on the spawn index, not on the parent's stream.
+  Appending a pigment therefore leaves the existing pigments' draws
+  unchanged, and changing the selection only changes which realisation each
+  draw is paired with. The doc says so (§8).
+
+**Open questions** D1–D5 are posed in Q&A/Documentation.
+
+No git commands that change repository state were run.
+
+### 2026-12-13 (Docs #2: acting on the answers to D1–D5)
+
+Written with Opus 5.5.
+
+**D1: a general command-line driver (done).**
+- New `scripts/sim_spectra/run_recipe.py RECIPE.json [--clobber]
+  [--outdir DIR] [--quiet]`.
+  - Exit 0: the file was written and the checks passed.
+  - Exit 1: a check failed; the file is kept.
+  - Exit 2: an invalid recipe, or the output exists without `--clobber`.
+    Nothing is written and no traceback is printed. The error names
+    `--clobber`.
+- The stop checks moved out of `run_prototype.py` into the library as
+  `simulate.check_output(ds)`, which returns a list of problems, so they now
+  have a unit test.
+- `run_prototype.py` is now a thin wrapper:
+  `run_recipe.main([prototype_gaussian.json, *flags])`.
+- New tests:
+  - `test_check_output_clean_and_each_problem` in
+    `test_sim_spectra_simulate.py` (no `robust` needed);
+  - `test_sim_spectra_run_recipe.py`: argument parsing, exit 2 on a bad
+    recipe and on an existing file, the wrapper passing its recipe (all
+    without `robust` or PB24), and an end-to-end run that is skipped without
+    them.
+- Checked by hand:
+  - `run_prototype.py` without `--clobber` refused to overwrite your file
+    (status 2);
+  - `run_recipe.py prototype_gaussian.json --outdir <scratchpad>` wrote
+    14.5 MB in 3.3 s and printed "checks passed". The scratch file is not in
+    the repository.
+
+**D2: no pin; the doc says the `pb24` branch is needed until it is merged.**
+
+**D3: the prototype scripts stay as they are.** The doc already says they
+are specific to the prototype.
+
+**D4: moved the page to `docs/source/simulated_spectra.md`.**
+- Added it to `docs/source/index.md` under a new "Simulations" toctree.
+- The relative `../` links became GitHub URLs (`blob/main/...` for files,
+  `tree/main/...` for directories), the convention of `provenance.md`.
+- Updated §3 (quick start shows `run_recipe.py` for any recipe), §5.1 (the
+  command, its options, the checks, exit codes, and the Python equivalent
+  plus `check_output`), §5.3, the requirements table (D2), and the code map.
+- Updated the path in `check_spawn_order.py`'s docstring.
+
+**D5: no change.**
+
+**Checks.**
+- Sphinx build (`python -m sphinx -b html -E source <scratchpad>`): the new
+  page gives no warnings. All the build's warnings are pre-existing docutils
+  complaints about `epft_up.moana` docstrings.
+- `conf.py` suppresses `myst.xref_missing`, so I checked the rendered HTML
+  directly: all ten Contents links resolve to the section ids.
+- Full suite: 209 passed (203 before, plus 6 new).
+
+**Learned.**
+- `docs/source/` uses MyST with `myst_heading_anchors = 3`. GitHub-style
+  in-page anchors such as `#1-what-a-run-does` therefore resolve in Sphinx
+  too.
+- Because `myst.xref_missing` is suppressed, a broken internal link fails
+  silently; check the HTML.
+- The Sphinx build already warns about RST formatting in the `moana`
+  docstrings. That is not touched here.
+
+**New questions** D6 (API pages for `sim_spectra`) and D7 (`main` vs branch
+links) are in Q&A/Documentation.
+
+No git commands that change repository state were run. The doc was moved with
+`mv`; it was untracked, so there was no `git mv`.

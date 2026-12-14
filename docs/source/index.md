@@ -49,6 +49,13 @@ models/index
 
 ```{toctree}
 :maxdepth: 2
+:caption: Simulations
+
+simulated_spectra
+```
+
+```{toctree}
+:maxdepth: 2
 :caption: Reference
 
 api/index

@@ -1,0 +1,26 @@
+{
+  "run": {
+    "n_realisations": 200,
+    "selection": "random",
+    "n_per_realisation": 5,
+    "seed": 20261213,
+    "theta_s": 0.0,
+    "chl_range": null,
+    "outfile": "sim_gaussian_prototype.nc"
+  },
+  "pigments": [
+    {
+      "name": "gauss530",
+      "wave0": 530.0,
+      "fwhm": 10.0,
+      "area": 0.5,
+      "sigma_wave0": 2.0,
+      "sigma_fwhm": 1.0,
+      "area_pert_low_pct": 80.0,
+      "area_pert_high_pct": 30.0,
+      "scale_with_chl": true,
+      "chl_ref": 1.0,
+      "chl_exponent": 1.0
+    }
+  ]
+}
