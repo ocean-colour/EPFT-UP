@@ -231,8 +231,8 @@ to the area. Two points from it matter here:
   the signal.
 
 With `scale_with_chl` and `chl_exponent = 1`, the feature grows in
-proportion to `C`. PB24's `C` spans about 0.003 to 660 mg m⁻³, so the
-feature does too. Use `chl_range` to restrict it.
+proportion to `C`. In the prototype `C` spans 0.003 to 660 mg m⁻³, so the
+feature's area spans five orders of magnitude too. Use `chl_range` to restrict it.
 
 ### 4.5 Example: two features, a fixed chlorophyll range
 
@@ -398,9 +398,9 @@ plotting functions that take the output dataset:
 | Function | Figure |
 |---|---|
 | `plot_rrs_examples(ds, samples, wave_range=None)` | Rrs with and without the features for chosen samples; `wave_range` zooms in |
-| `plot_absorption_examples(ds, samples, log=True)` | `a`, `a_pig` and their sum for chosen samples |
-| `plot_draw_histograms(ds, pigment=None, bins=30)` | histograms of the drawn `wave0`, `fwhm` and `area` |
-| `feature_strength(ds, window=(510, 550))` | per sample: peak relative and absolute ΔRrs, and peak `a_pig / a` in the window (no plot) |
+| `plot_absorption_examples(ds, samples, log=True)` | `a` and `a + Σ a_pig` for chosen samples |
+| `plot_draw_histograms(ds, pigment=None, bins=30)` | histograms of one pigment's drawn `wave0`, `fwhm` and `area / area_scaled` |
+| `feature_strength(ds, window=(510, 550))` | per sample: peak relative and absolute ΔRrs over all wavelengths, and peak `Σ a_pig / a` in the window (no plot) |
 | `plot_feature_strength(ds, window=(510, 550))` | those strengths against `C` |
 
 The prototype scripts in
@@ -433,8 +433,10 @@ and commit attributes. The run uses one generator,
 Because each draw has its own generator, changing one setting (switching a
 spread on or off, changing `sigma_fwhm`) leaves the other draws' values
 unchanged. A draw that is off uses no random numbers. Changing the
-selection (`n_realisations`, `chl_range`, `selection`) or adding a pigment
-before an existing one does change the draws.
+selection (`n_realisations`, `chl_range`, `selection`) changes which
+realisation each draw is paired with, and inserting a pigment ahead of an
+existing one gives that pigment new draws (appending one at the end does
+not). `scripts/sim_spectra/check_spawn_order.py` checks these statements.
 
 ## 9. Limitations
 
@@ -454,6 +456,13 @@ before an existing one does change the draws.
   turns it off again, `Rrs_from_iops` refuses to run.
 
 ## 10. Where the code is
+
+The API reference documents every function:
+{doc}`simulate <api/sim_spectra/simulate>`,
+{doc}`gaussian <api/sim_spectra/gaussian>`,
+{doc}`rt <api/sim_spectra/rt>` and
+{doc}`plots <api/sim_spectra/plots>`. These links work on the
+documentation site only; on GitHub, follow the file links below.
 
 | File | Contents |
 |---|---|

@@ -279,6 +279,10 @@ Then generate any new code, modify docs, etc. as needed.
 If you have any additional questions, ask me in Q&A/Documentation.
 Use Opus 5.5. Log your work.
 
+3. Read my answers to the questions that you posed in Q&A/Documentation.
+Then modify the documentation as needed.
+Use Opus 5.5. Log your work.
+
 ### Execution
 
 ## Q&A
@@ -1434,6 +1438,10 @@ was not rerun.
   Appending a pigment therefore leaves the existing pigments' draws
   unchanged, and changing the selection only changes which realisation each
   draw is paired with. The doc says so (§8).
+  Verified by the new `scripts/sim_spectra/check_spawn_order.py`, which
+  uses synthetic IOPs, so it needs no PB24. It has three checks, all of
+  which pass: appending a pigment keeps the existing draws, consuming the
+  parent stream keeps them, and inserting a pigment ahead changes them.
 
 **Open questions** D1–D5 are posed in Q&A/Documentation.
 
@@ -1508,3 +1516,61 @@ links) are in Q&A/Documentation.
 
 No git commands that change repository state were run. The doc was moved with
 `mv`; it was untracked, so there was no `git mv`.
+
+### 2026-12-13 (Docs #3: acting on the answers to D6–D7)
+
+Written with Opus 5.5.
+
+**D6: API pages for `epft_up.sim_spectra` (done).**
+- New `docs/source/api/sim_spectra/{simulate,gaussian,rt,plots}.rst`, each
+  with `automodule` and `:members:`, as for `moana`.
+- `docs/source/api/index.rst` has a new "epft_up.sim_spectra" toctree and a
+  sentence pointing to the user guide.
+- `docs/source/simulated_spectra.md` §10 links to the four API pages with
+  `{doc}` roles. These links work on the site only; on GitHub, the file links
+  in the table remain.
+- `conf.py`: `autodoc_mock_imports` is now
+  `['earthaccess', 'jax', 'robust']`, with a comment.
+  - RTD installs `pip install .`, and `setup.py` does not list `robust` or
+    `jax`: they come from git, through `requirements.txt` only.
+  - Only `epft_up/sim_spectra/rt.py` imports them, which I checked with grep,
+    so the mocks touch no other module.
+  - The mocked `jax.config.update` is a no-op, so `rt.py` needed no guard
+    after all. Docs #2's D6 said it would; that was wrong.
+  - `ocpy` is not mocked: `simulate.py` already tolerates its absence.
+  - Mocked constants (`rt.MODEL_NAME`, `MODEL_PROVENANCE`, `THETA_S_MAX`) are
+    listed with their descriptions but no value.
+
+**D7: links stay at `blob/main/...`** (no change).
+
+**Fixed: four edits from Docs #1 had never been applied.** In Docs #1 I ran
+two replacement scripts as `conda run -n ocean14 python - <<EOF`. `conda run`
+does not pass a heredoc through on stdin, so Python ran nothing and printed
+nothing, and I did not notice. Lost were:
+- the three corrections to the §7 table (`plot_absorption_examples`,
+  `plot_draw_histograms`, `feature_strength`), made after reading `plots.py`;
+- the §4.4 sentence on the range of `C` (it said "PB24's `C`" for what was the
+  prototype's range);
+- the §8 sentence on what changes the draws (it said changing the selection
+  changes the draws; `check_spawn_order.py` shows that it only re-pairs
+  them);
+- the Docs #1 log line recording `check_spawn_order.py`.
+
+All are now applied, from a script file. §8 now also names
+`check_spawn_order.py`. Docs #2's edits were made from a file or with `sed`,
+and I checked that they are in place.
+
+**Lesson (repository practice).** Pipe Python to `conda run` only as a file
+(`conda run -n ocean14 python path/to/script.py`), never as `python -` with a
+heredoc. Have every edit script print a confirmation, and check for it.
+
+**Checks.**
+- Sphinx build (`-E`, into the scratchpad): no warnings from the new or
+  changed pages. The build's only warnings are the pre-existing ones in
+  `epft_up.moana` docstrings.
+- The four API pages list every public function and constant of their
+  modules.
+- The `{doc}` links in §10 resolve.
+- Full suite: 209 passed.
+
+No git commands that change repository state were run.

@@ -74,8 +74,11 @@ autodoc_default_options = {
 autodoc_typehints = 'description'      # built-in (no sphinx-autodoc-typehints dep)
 
 # `earthaccess` touches the network at import-time paths we never exercise in
-# a docs build; everything else EPFT-UP imports is pip-installed by RTD.
-autodoc_mock_imports = ['earthaccess']
+# a docs build. `robust` (retrieve-or-bust) and `jax` are needed only by
+# epft_up.sim_spectra.rt and come from git, not from setup.py, so RTD does
+# not install them: mock both (the mocked `jax.config.update` is a no-op).
+# `ocpy` needs no mock: epft_up.sim_spectra.simulate tolerates its absence.
+autodoc_mock_imports = ['earthaccess', 'jax', 'robust']
 
 # Napoleon settings
 napoleon_numpy_docstring = True
