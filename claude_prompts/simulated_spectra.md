@@ -869,3 +869,107 @@ What I learned:
   same. A `git pull` in `retrieve-or-bust` (JXP's call) would align them.
 
 No git commands that change repository state were run.
+
+### 2026-12-13 (Prototype #4: `simulate.py`)
+
+Executed Prototype prompt #4 (Opus 5.5).
+
+What was done:
+
+- `epft_up/sim_spectra/simulate.py`, functions only:
+  - **Recipe.** `validate_recipe(dict)` checks keys at every level (unknown
+    and missing keys are errors), types and ranges, rejects duplicate names
+    and an empty list, and fills `RUN_DEFAULTS` and `PIGMENT_DEFAULTS`. It
+    returns a new dict and leaves the input unchanged. Booleans are not
+    accepted as numbers. `outfile` must be a bare `*.nc` name, because the
+    driver owns the directory. `read_recipe(path)` returns
+    `(recipe, text_verbatim)`.
+  - **Selection.** `select_realisations(rng, candidates, n, selection, chl=None,
+    chl_range=None)`. Candidates and `C` are passed in. The `chl_range` filter
+    is inclusive. Sequential takes the lowest ids; random uses
+    `rng.choice(..., replace=False)`.
+  - **IOPs.** `load_pb24_iops(ids)` loads through `ocpy.hydrolight.pb24.load_iops`
+    and forms `a`, `bb_w`, `bb_p` and `C` in float64. `read_pb24_chl(ids)`
+    reads `C` for the filter.
+  - **Core.** `simulate_core(wave, a, bb_w, bb_p, chl, realisation, recipe, rng,
+    recipe_text=None)` returns the Dataset and does no I/O. The layout follows
+    the prompt: `sample`, `pigment` and `wave` dims; every variable and
+    coordinate has `units` and `long_name`; there is no `bb_w`, `bb_p` or
+    `theta_s` variable.
+  - **Attributes.** `output_attributes(recipe, recipe_text)` builds the
+    netCDF-safe global attributes.
+  - **Driver.** `run_simulation(recipe_path, clobber=False, outdir=None)`,
+    with `default_output_dir()` = `$OS_COLOR/EPFT-UP/sim_spectra`. An existing
+    output is refused before any work is done, the directory is created if
+    absent, and the file is written with the `netcdf4` engine.
+- `epft_up/tests/test_sim_spectra_simulate.py`: **45 tests**:
+  - recipe defaults, 27 parametrised validation errors, and the verbatim
+    recipe text;
+  - sequential, random and `chl_range` selection, including that sequential
+    selection draws no random numbers;
+  - the core's dims, variables, units and attributes;
+  - zero area gives `Rrs == Rrs_base` exactly; `ΔRrs < 0` at the band nearest
+    each realised `wave0` and `≤ 0` everywhere;
+  - `Σ a_pig = area` (1e-10); the Chl scaling, perturbation bounds and FWHM
+    floor;
+  - same seed → `assert_identical`; a different seed differs;
+  - draw independence; two pigments; a netCDF round trip of values and
+    attributes; shape refusal;
+  - the clobber refusal, without any dependencies;
+  - one end-to-end run on real PB24 (realisations 1–2, two samples each)
+    checking that `a` equals `aw + aph + ag + aNAP` from `load_ds` bit for
+    bit, that `C` matches, the `recipe` attribute, and clobber.
+
+Results:
+
+- New tests: 45 passed. Full EPFT-UP suite: **192 passed**.
+- With `robust` hidden, the sim_spectra tests give 58 passed and 12 skipped:
+  everything that reaches `rt.py` skips, and the recipe, selection and
+  clobber tests run.
+- With `ocpy.hydrolight.pb24` hidden, which is CI's situation until `pb24` is
+  merged, they give 81 passed and 1 skipped (only the end-to-end test).
+
+Decisions taken here (JXP may want to revisit):
+
+- **Generators.** The prompt says "one generator, seeded from `seed`, … for
+  the selection and then for the draws". My Prototype #2 log recommended
+  separate generators per draw. Both hold:
+  - the run's single `default_rng(seed)` makes the random selection itself;
+  - `simulate_core` then calls `rng.spawn(3 × n_pigments)` and uses child
+    `3k`, `3k+1`, `3k+2` for pigment `k`'s `wave0`, `fwhm` and area.
+  - `spawn` does not consume the parent's stream (checked). So the draws do
+    not depend on whether, or how, selection used it: the `chl_range` filter
+    or a changed `n_realisations` shifts the selection but not the
+    per-sample draw sequences. Turning one spread off leaves the other draws
+    unchanged, which is tested.
+  - The order is written out in the module docstring.
+- **Random selection is returned sorted by id**, so the file is in ascending
+  realisation order either way. The set chosen is what the seed determines;
+  only the order is canonicalised.
+- **Two recipe attributes.** `recipe` is the file verbatim, as asked.
+  `recipe_resolved` is the validated recipe with defaults filled, so a reader
+  need not know the defaults.
+- **Extra provenance.** `epft_up_commit` and `ocpy_commit` (HEAD, with a
+  `-dirty` suffix when the tree has uncommitted changes; read-only git) and
+  `rt_package_commit` from `rt.py`. EPFT-UP and `ocpy` both have uncommitted
+  work right now, so files made today will say `-dirty`, which is accurate.
+  Also `view = "nadir"` and `theta_s_units`.
+- **Optional imports.** `rt` and `ocpy.hydrolight.pb24` are imported at the
+  top inside `try`/`except ModuleNotFoundError`. The error is re-raised unless
+  the missing module is `robust`/`jax` or the `ocpy` reader itself, so a
+  genuine bug inside them is not swallowed. Functions that need a missing
+  dependency raise `ImportError` saying what to install.
+
+What I learned:
+
+- `numpy.random.Generator.spawn` (numpy 2.4.6 here) leaves the parent state
+  unchanged and is deterministic in the seed and the number of earlier
+  spawns. Calling `simulate_core` twice with the *same* generator object
+  therefore gives different children the second time; a fresh
+  `default_rng(seed)` per run, as the driver does, avoids that.
+- Point-sampled features sum to their area to 1e-10 inside the real pipeline
+  as well, so `a_pig.sum("wave")` is a usable integrity check on output files.
+- `retrieve-or-bust` is now at `205a5e4` locally (pulled since Prototype #3),
+  so `rt_package_commit` matches what `requirements.txt` installs.
+
+No git commands that change repository state were run.
